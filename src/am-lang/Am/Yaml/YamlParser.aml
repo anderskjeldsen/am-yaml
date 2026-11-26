@@ -153,6 +153,7 @@ namespace Am.Yaml {
 
             // Otherwise try to parse as a mapping (key: value lines)
             // We try to read a line and detect if it contains ':'
+            var firstColumn = this.peekIndent()
             var line = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
             this.skipLineEnding()
             var trimmed = line.trim()
@@ -162,7 +163,7 @@ namespace Am.Yaml {
                 // Has a colon with something after it — it's a key: value line
                 // Build a mapping by re-processing this line and subsequent lines
                 var obj = new YamlObject()
-                this.processMappingLine(trimmed, indent, obj)
+                this.processMappingLine(trimmed, indent, firstColumn, obj)
 
                 // Continue reading lines at the same indent level
                 while (this.parser.hasMore()) {
@@ -187,7 +188,7 @@ namespace Am.Yaml {
                     if (nextTrimmed.getLength() == 0 || nextTrimmed.startsWith("#")) {
                         // skip
                     } else {
-                        this.processMappingLine(nextTrimmed, indent, obj)
+                        this.processMappingLine(nextTrimmed, indent, currentIndent, obj)
                     }
                 }
                 return YamlValue.fromObject(obj)
@@ -200,6 +201,8 @@ namespace Am.Yaml {
                 if (this.parser.hasMore() && this.peekIndent() >= childIndent) {
                     var childValue = this.parseValue(childIndent)
                     obj.putValue(key, childValue)
+                } else if (this.startsCompactSequence(firstColumn)) {
+                    obj.putValue(key, YamlValue.fromArray(this.parseSequenceAt(firstColumn, false)))
                 } else {
                     obj.putNull(key)
                 }
@@ -225,7 +228,7 @@ namespace Am.Yaml {
                     if (nextTrimmed.getLength() == 0 || nextTrimmed.startsWith("#")) {
                         // skip
                     } else {
-                        this.processMappingLine(nextTrimmed, indent, obj)
+                        this.processMappingLine(nextTrimmed, indent, currentIndent, obj)
                     }
                 }
                 return YamlValue.fromObject(obj)
@@ -253,7 +256,23 @@ namespace Am.Yaml {
             return count
         }
 
-        private fun processMappingLine(line: String, indent: Int, obj: YamlObject) {
+        // True when the next line is a '- ' item exactly at `column`: a
+        // sequence level with its key (`options:` then `- -m68030` under
+        // it, YAML's compact form), the key's value. Compared by real column,
+        // not the nominal indent, so the next item of an enclosing sequence
+        // (whose dash is left of the key) never qualifies.
+        private fun startsCompactSequence(column: Int): Bool {
+            if (!this.parser.hasMore()) {
+                return false
+            }
+            if (this.peekIndent() != column) {
+                return false
+            }
+            return this.peekNonSpaceChar() == YamlParser.dash
+        }
+
+        // `keyColumn` is the real column the key starts at.
+        private fun processMappingLine(line: String, indent: Int, keyColumn: Int, obj: YamlObject) {
             var colonPos = line.indexOf(":")
             if (colonPos < 0) {
                 // No colon - skip non-mapping line
@@ -273,6 +292,8 @@ namespace Am.Yaml {
                     } else {
                         obj.putValue(key, this.parseValue(childIndent))
                     }
+                } else if (this.startsCompactSequence(keyColumn)) {
+                    obj.putValue(key, YamlValue.fromArray(this.parseSequenceAt(keyColumn, false)))
                 } else {
                     obj.putNull(key)
                 }
@@ -289,6 +310,13 @@ namespace Am.Yaml {
         }
 
         private fun parseSequence(indent: Int): YamlArray {
+            return this.parseSequenceAt(indent, true)
+        }
+
+        // `warnStray`: false for a compact sequence (level with its key),
+        // where a non-dash line at the same column is simply the key's next
+        // sibling, not a mis-indented field.
+        private fun parseSequenceAt(indent: Int, warnStray: Bool): YamlArray {
             var arr = new YamlArray()
 
             while (this.parser.hasMore()) {
@@ -302,10 +330,11 @@ namespace Am.Yaml {
                     break
                 }
 
-                // Skip leading spaces to reach '-'
-                this.skipSpaces()
-
-                var c = this.parser.peekChar()
+                // Look for the '-' without consuming the indentation: a line
+                // that ends the sequence must keep it for the caller, which
+                // compares indents (the next key of the enclosing mapping).
+                var dashColumn = currentIndent
+                var c = this.peekNonSpaceChar()
                 if (c != YamlParser.dash) {
                     // A non-dash line still at (or past) the sequence's own
                     // indent cannot belong to the sequence -- a sibling item
@@ -325,23 +354,31 @@ namespace Am.Yaml {
                         strayLine = strayPeek.substring(0UI, nlIdx.toUInt())
                     }
                     var strayTrim: String = strayLine.trim()
-                    if (strayTrim.getLength() > 0 && strayTrim.indexOf(":") >= 0) {
+                    if (warnStray && strayTrim.getLength() > 0 && strayTrim.indexOf(":") >= 0) {
                         ("Warning: YAML line is indented level with the '- ' it"
                             + " should nest under, so it is being IGNORED: '"
                             + strayTrim + "'. Indent it deeper than the dash"
                             + " (a single tab counts as 2, the same as 2 spaces"
                             + " -- use 4 spaces or 2-spaces-plus-a-tab).").println()
                     }
+                    if (warnStray) {
+                        // As before compact sequences: the stray line's
+                        // indentation is consumed before the sequence ends.
+                        this.skipSpaces()
+                    }
                     break
                 }
 
-                // consume '-'
+                // Skip the indentation, then consume '-'
+                this.skipSpaces()
                 this.parser.skip(1UI)
 
                 // skip space after '-'
+                var itemKeyColumn = dashColumn + 1
                 var afterDash = this.parser.peekChar()
                 if (afterDash == YamlParser.space) {
                     this.parser.skip(1UI)
+                    itemKeyColumn = itemKeyColumn + 1
                 }
 
                 // Read the rest of the line
@@ -368,7 +405,7 @@ namespace Am.Yaml {
                     if (colonPos >= 0) {
                         // Inline mapping within sequence item
                         var itemObj = new YamlObject()
-                        this.processMappingLine(trimmed, indent + 2, itemObj)
+                        this.processMappingLine(trimmed, indent + 2, itemKeyColumn, itemObj)
 
                         // Read additional lines of this mapping item
                         while (this.parser.hasMore()) {
@@ -384,7 +421,7 @@ namespace Am.Yaml {
                             this.skipLineEnding()
                             var nextTrimmed = nextLine.trim()
                             if (nextTrimmed.getLength() > 0 && !nextTrimmed.startsWith("#")) {
-                                this.processMappingLine(nextTrimmed, indent + 2, itemObj)
+                                this.processMappingLine(nextTrimmed, indent + 2, nextIndent, itemObj)
                             }
                         }
                         arr.addValue(YamlValue.fromObject(itemObj))

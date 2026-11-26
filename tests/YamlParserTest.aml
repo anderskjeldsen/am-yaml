@@ -41,6 +41,51 @@ namespace Am.Yaml.Tests {
             Assert.assertTrue(item1.getString("gccCommand") == "am-cc")
         }
 
+        // A sequence whose '- ' items are level with their key is the key's
+        // value (YAML's compact form). am-ctzc2p and am-game-ui write their
+        // additionalAsmSources options this way; it was read as empty, so
+        // vasm ran without -I and failed (Redmine #669).
+        test sequenceLevelWithItsKeyInASequenceItem() {
+            var newlineBytes: UByte[] = [10UB]
+            var nl: String = String.fromBytes(newlineBytes, "UTF-8")
+            var yamlStr: String = "sources:" + nl
+                + "  - input: a.s" + nl
+                + "    options:" + nl
+                + "    - -m68030" + nl
+                + "    - -no-opt" + nl
+                + "    output: a.o" + nl
+                + "  - input: b.s" + nl
+            var tp: TextParser = new TextParser(yamlStr)
+            var root = new YamlParser(tp).parse()
+            var arr: YamlArray = root.asObject().getArray("sources")
+            Assert.assertEquals(2, arr.size())
+            var item0: YamlObject = arr.getObject(0)
+            var opts: YamlArray = item0.getArray("options")
+            Assert.assertEquals(2, opts.size())
+            Assert.assertTrue(opts.getString(0) == "-m68030")
+            Assert.assertTrue(opts.getString(1) == "-no-opt")
+            Assert.assertTrue(item0.getString("output") == "a.o")
+            Assert.assertTrue(arr.getObject(1).getString("input") == "b.s")
+        }
+
+        test sequenceLevelWithItsKeyAtTopLevel() {
+            var newlineBytes: UByte[] = [10UB]
+            var nl: String = String.fromBytes(newlineBytes, "UTF-8")
+            var yamlStr: String = "id: x" + nl
+                + "features:" + nl
+                + "- one" + nl
+                + "- two" + nl
+                + "version: 1" + nl
+            var tp: TextParser = new TextParser(yamlStr)
+            var root = new YamlParser(tp).parse()
+            var obj: YamlObject = root.asObject()
+            var feats: YamlArray = obj.getArray("features")
+            Assert.assertEquals(2, feats.size())
+            Assert.assertTrue(feats.getString(1) == "two")
+            Assert.assertTrue(obj.getString("version") == "1")
+            Assert.assertTrue(obj.getString("id") == "x")
+        }
+
         test parseSimpleSequence() {
             var newlineBytes: UByte[] = [10UB]
             var nl: String = String.fromBytes(newlineBytes, "UTF-8")
