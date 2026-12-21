@@ -169,5 +169,148 @@ namespace Am.Yaml.Tests {
             Assert.assertTrue(target0.getString("id") == "linux-x64")
             Assert.assertTrue(target0.getString("platform") == "linux-x64")
         }
+
+        // #843: a colon is the mapping indicator only when followed by a
+        // space or the end of the line (YAML 1.2). `- /a:/b:ro` and
+        // `- https://x` are plain strings, not inline mappings.
+        test sequenceItemColonWithoutSpace() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "extraVolumes:" + nl
+                + "  - /host/run.uae:/conf/run.uae:ro" + nl
+                + "  - https://example.org/x" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var arr: YamlArray = root.asObject().getArray("extraVolumes")
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getString(0) == "/host/run.uae:/conf/run.uae:ro")
+            Assert.assertTrue(arr.getString(1) == "https://example.org/x")
+        }
+
+        // #843: quoting an item does not help on the old code -- the colon
+        // check ran before scalar/quote handling. A colon inside quotes is
+        // never a mapping indicator.
+        test sequenceItemQuotedColon() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "items:" + nl
+                + "  - \"https://example.org/x\"" + nl
+                + "  - 'a:b'" + nl
+                + "  - \"key: value\"" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var arr: YamlArray = root.asObject().getArray("items")
+            Assert.assertEquals(3, arr.size())
+            Assert.assertTrue(arr.getString(0) == "https://example.org/x")
+            Assert.assertTrue(arr.getString(1) == "a:b")
+            Assert.assertTrue(arr.getString(2) == "key: value")
+        }
+
+        // `key: value` items in a sequence are still mappings, also when the
+        // value itself contains colons (a URL, a quoted colon, a Windows
+        // path). Regression guard for the #843 fix.
+        test sequenceItemKeyValueWithColonsInValue() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "items:" + nl
+                + "  - url: https://example.org/x" + nl
+                + "    name: \"a: b\"" + nl
+                + "  - path: C:\\Users\\x" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var arr: YamlArray = root.asObject().getArray("items")
+            Assert.assertEquals(2, arr.size())
+            var item0: YamlObject = arr.getObject(0)
+            Assert.assertTrue(item0.getString("url") == "https://example.org/x")
+            Assert.assertTrue(item0.getString("name") == "a: b")
+            var item1: YamlObject = arr.getObject(1)
+            Assert.assertTrue(item1.getString("path") == "C:\\Users\\x")
+        }
+
+        // #843: Windows-style paths in sequence items -- the colon is
+        // followed by a backslash or a slash, never a space.
+        test sequenceItemWindowsStylePath() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "paths:" + nl
+                + "  - C:\\Users\\anders\\file.txt" + nl
+                + "  - D:/data/x" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var arr: YamlArray = root.asObject().getArray("paths")
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getString(0) == "C:\\Users\\anders\\file.txt")
+            Assert.assertTrue(arr.getString(1) == "D:/data/x")
+        }
+
+        // A colon at the END of the line is still a mapping indicator
+        // (YAML 1.2): `- key:` opens a nested block, and with no deeper line
+        // the value is null. Both must keep working after the #843 fix.
+        test sequenceItemTrailingColon() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "items:" + nl
+                + "  - key:" + nl
+                + "      nested: value" + nl
+                + "  - empty:" + nl
+                + "  - other: x" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var arr: YamlArray = root.asObject().getArray("items")
+            Assert.assertEquals(3, arr.size())
+            var item0: YamlObject = arr.getObject(0)
+            Assert.assertTrue(item0.getObject("key").getString("nested") == "value")
+            var item1: YamlObject = arr.getObject(1)
+            Assert.assertTrue(item1.getValue("empty").isNull())
+            Assert.assertTrue(arr.getObject(2).getString("other") == "x")
+        }
+
+        // #843 nested: a sequence under a mapping item, whose own items
+        // contain colons without a following space.
+        test sequenceItemNestedSequenceWithColons() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "matrix:" + nl
+                + "  - name: \"a:b\"" + nl
+                + "    volumes:" + nl
+                + "      - /host:/conf:ro" + nl
+                + "      - https://example.org/x" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var arr: YamlArray = root.asObject().getArray("matrix")
+            Assert.assertEquals(1, arr.size())
+            var item0: YamlObject = arr.getObject(0)
+            Assert.assertTrue(item0.getString("name") == "a:b")
+            var vols: YamlArray = item0.getArray("volumes")
+            Assert.assertEquals(2, vols.size())
+            Assert.assertTrue(vols.getString(0) == "/host:/conf:ro")
+            Assert.assertTrue(vols.getString(1) == "https://example.org/x")
+        }
+
+        // #841's fixture shape: a flow-form value keeps reading as the raw
+        // string it always was (this parser has no flow support). The #843
+        // fix must not change that -- the mapping colon after the key comes
+        // first and is followed by a space.
+        test flowFormMappingValueUnchanged() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "extraVolumes: [\"/host/run.uae:/conf/run.uae:ro\", \"/host/rom:/rom\"]" + nl
+                + "more: ['/a:/b']" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("extraVolumes") == "[\"/host/run.uae:/conf/run.uae:ro\", \"/host/rom:/rom\"]")
+            Assert.assertTrue(obj.getString("more") == "['/a:/b']")
+        }
+
+        // #843 at the top level: a document that is one plain scalar
+        // containing ':' (no space after it) is a string, not a mapping.
+        test bareScalarDocumentWithColon() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var root = new YamlParser(new TextParser("https://example.org/x" + nl)).parse()
+            Assert.assertTrue(root.isString())
+            Assert.assertTrue(root.asString() == "https://example.org/x")
+        }
+
+        // #843 in a mapping's continuation lines: a line whose colon has no
+        // following space is not a `key: value` line and must not become a
+        // bogus key (processMappingLine's own colon check).
+        test mappingContinuationLineWithColonNoSpace() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "a: 1" + nl
+                + "https://example.org/x" + nl
+                + "b: 2" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("a") == "1")
+            Assert.assertTrue(obj.getString("b") == "2")
+            Assert.assertTrue(!obj.has("https"))
+        }
     }
 }
