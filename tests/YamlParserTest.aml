@@ -279,14 +279,24 @@ namespace Am.Yaml.Tests {
         // string it always was (this parser has no flow support). The #843
         // fix must not change that -- the mapping colon after the key comes
         // first and is followed by a space.
-        test flowFormMappingValueUnchanged() {
+        // #1548: a flow-form value is a real LIST, as v1 reads it — old
+        // am-yaml kept the raw text as a string (asserted here before), which
+        // made V2's array readers silently ignore 'key: [a, b]'.
+        test flowFormMappingValueIsAList() {
             var nl: String = String.fromBytes([10UB], "UTF-8")
             var yamlStr: String = "extraVolumes: [\"/host/run.uae:/conf/run.uae:ro\", \"/host/rom:/rom\"]" + nl
                 + "more: ['/a:/b']" + nl
-            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
             var obj: YamlObject = root.asObject()
-            Assert.assertTrue(obj.getString("extraVolumes") == "[\"/host/run.uae:/conf/run.uae:ro\", \"/host/rom:/rom\"]")
-            Assert.assertTrue(obj.getString("more") == "['/a:/b']")
+            var extra: YamlArray = obj.getArray("extraVolumes")
+            Assert.assertEquals(2, extra.size())
+            Assert.assertTrue(extra.getString(0) == "/host/run.uae:/conf/run.uae:ro")
+            Assert.assertTrue(extra.getString(1) == "/host/rom:/rom")
+            var more: YamlArray = obj.getArray("more")
+            Assert.assertEquals(1, more.size())
+            Assert.assertTrue(more.getString(0) == "/a:/b")
+            Assert.assertEquals(0, parser.warnings.getSize())
         }
 
         // #843 at the top level: a document that is one plain scalar
@@ -434,7 +444,10 @@ namespace Am.Yaml.Tests {
         // it, so the colon inside the quotes became a mapping indicator
         // and the item was read as a mapping. It is a string again, as
         // after the first #843 commit.
-        test singleQuotedEscapedQuoteItemIsAString() {
+        // #1548: '' inside a single-quoted scalar unescapes to one quote, as
+        // v1 reads it (the item is the string it's: x — asserted as the raw
+        // it''s: x before this fix).
+        test singleQuotedEscapedQuoteItemUnescapes() {
             var nl: String = String.fromBytes([10UB], "UTF-8")
             var yamlStr: String = "l:" + nl
                 + "  - 'it''s: x'" + nl
@@ -444,22 +457,23 @@ namespace Am.Yaml.Tests {
             var arr: YamlArray = root.asObject().getArray("l")
             Assert.assertEquals(2, arr.size())
             Assert.assertTrue(arr.getValue(0).isString())
-            Assert.assertTrue(arr.getString(0) == "it''s: x")
+            Assert.assertTrue(arr.getString(0) == "it's: x")
             Assert.assertTrue(arr.getString(1) == "z")
             Assert.assertEquals(0, parser.warnings.getSize())
         }
 
-        // Review M1, the mapping form: `'it''s: x': v` has the key
-        // 'it''s: x' (the raw token text, as after the first #843 commit)
-        // — not a mapping whose key is the fragment 'it''s.
-        test singleQuotedEscapedQuoteKeyIsAWholeKey() {
+        // Review M1, the mapping form, updated for #1548: `'it''s: x': v`
+        // has the key it's: x — the quotes stripped and '' unescaped, as v1
+        // reads it (the raw token text ''it''s: x'' was asserted before) —
+        // not a mapping whose key is the fragment 'it''s.
+        test singleQuotedEscapedQuoteKeyIsUnquotedAndUnescaped() {
             var nl: String = String.fromBytes([10UB], "UTF-8")
             var yamlStr: String = "'it''s: x': v" + nl + "z: 1" + nl
             var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
             var root = parser.parse()
             var obj: YamlObject = root.asObject()
-            Assert.assertTrue(obj.has("'it''s: x'"))
-            Assert.assertTrue(obj.getString("'it''s: x'") == "v")
+            Assert.assertTrue(obj.has("it's: x"))
+            Assert.assertTrue(obj.getString("it's: x") == "v")
             Assert.assertTrue(obj.getString("z") == "1")
             Assert.assertEquals(0, parser.warnings.getSize())
         }
@@ -468,7 +482,9 @@ namespace Am.Yaml.Tests {
         // the next character, so \" does not end the span and the colon
         // after it stays inside the quotes. (This half already worked; it
         // pins that the M1 change did not disturb it.)
-        test doubleQuotedEscapedQuoteItemIsAString() {
+        // #1548: \" inside a double-quoted scalar unescapes to one quote, as
+        // v1 reads it (the raw backslash sequence was asserted before).
+        test doubleQuotedEscapedQuoteItemUnescapes() {
             var nl: String = String.fromBytes([10UB], "UTF-8")
             var yamlStr: String = "l:" + nl
                 + "  - \"a \\\" b: c\"" + nl
@@ -477,7 +493,7 @@ namespace Am.Yaml.Tests {
             var root = parser.parse()
             var arr: YamlArray = root.asObject().getArray("l")
             Assert.assertEquals(2, arr.size())
-            Assert.assertTrue(arr.getString(0) == "a \\\" b: c")
+            Assert.assertTrue(arr.getString(0) == "a \" b: c")
             Assert.assertTrue(arr.getString(1) == "z")
             Assert.assertEquals(0, parser.warnings.getSize())
         }
@@ -572,7 +588,10 @@ namespace Am.Yaml.Tests {
         // Review M4: a top-level multi-line flow sequence loses everything
         // after its first line — v1 reads the whole collection. Loud
         // instead of silent (the collection itself is not implemented).
-        test multiLineFlowSequenceWarns() {
+        // #1548: a flow sequence spanning several lines now parses as a
+        // real list, as v1 reads it (it warned about the continuation lines
+        // and dropped them before this fix).
+        test multiLineFlowSequenceParses() {
             var nl: String = String.fromBytes([10UB], "UTF-8")
             var yamlStr: String = "id: p" + nl
                 + "availableFeatures: [" + nl
@@ -582,11 +601,14 @@ namespace Am.Yaml.Tests {
                 + "version: 1" + nl
             var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
             var root = parser.parse()
-            Assert.assertTrue(root.asObject().getString("id") == "p")
-            Assert.assertEquals(1, parser.warnings.getSize())
-            var w: String = parser.warnings.get(0)
-            Assert.assertTrue(w.indexOf("line 3") >= 0)
-            Assert.assertTrue(w.indexOf("a,") >= 0)
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("id") == "p")
+            var feats: YamlArray = obj.getArray("availableFeatures")
+            Assert.assertEquals(2, feats.size())
+            Assert.assertTrue(feats.getString(0) == "a")
+            Assert.assertTrue(feats.getString(1) == "b")
+            Assert.assertTrue(obj.getString("version") == "1")
+            Assert.assertEquals(0, parser.warnings.getSize())
         }
 
         // Review M3: the 'did you mean' hint only appears when the text

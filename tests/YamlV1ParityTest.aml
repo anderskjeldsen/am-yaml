@@ -1,0 +1,236 @@
+namespace Am.Yaml.Tests {
+
+    // #1548: the silent wrong cases and the constructs v1 (SnakeYAML) reads
+    // that am-yaml dropped or mis-read. Each test names the probe file from
+    // the reviews (wt-s46/scratch/review6/y/) it pins.
+    class YamlV1ParityTest {
+        import Am.Lang
+        import Am.Yaml
+        import Am.Tests
+        import Am.Util.Parsers.Text
+
+        private fun parse(yaml: String): YamlParser {
+            return new YamlParser(new TextParser(yaml))
+        }
+
+        private fun nl(): String {
+            var newlineBytes: UByte[] = [10UB]
+            return String.fromBytes(newlineBytes, "UTF-8")
+        }
+
+        // b03: a whitespace-only line of 128+ characters used to look like
+        // content (the peek window is 128), end the mapping and then be
+        // dropped in silence. v1 reads {k=1, z=2}.
+        test whitespaceOnlyLineLongerThanThePeekDoesNotEndTheMapping() {
+            var spaces: String = ""
+            var i: Int = 0
+            while (i < 300) {
+                spaces = spaces + " "
+                i = i + 1
+            }
+            var p: YamlParser = this.parse("k: 1" + this.nl() + spaces + this.nl() + "z: 2" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("k") == "1")
+            Assert.assertTrue(obj.getString("z") == "2")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // a28 / m3: '--- id: p' on one line used to parse to [{-- id: p}]
+        // with no warning. v1 REJECTS a block mapping on the marker line, so
+        // am-yaml must be loud.
+        test documentStartMarkerWithABlockMappingIsLoud() {
+            var p: YamlParser = this.parse("--- id: p" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() > 0)
+        }
+
+        // m1: v1 reads '--- hello' as the scalar "hello"; old am-yaml read
+        // [-- hello] in silence.
+        test documentStartMarkerWithAnInlineScalar() {
+            var p: YamlParser = this.parse("--- hello" + this.nl())
+            var root = p.parse()
+            Assert.assertTrue(root.isString())
+            Assert.assertTrue(root.asString() == "hello")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // m2: v1 reads '--- [a, b]' as the list [a, b].
+        test documentStartMarkerWithAnInlineFlowSequence() {
+            var p: YamlParser = this.parse("--- [a, b]" + this.nl())
+            var root = p.parse()
+            Assert.assertTrue(root.isArray())
+            var arr: YamlArray = root.asArray()
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getString(0) == "a")
+            Assert.assertTrue(arr.getString(1) == "b")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // a38: a second '---' starts a second document, which v1 rejects
+        // ("expected a single document in the stream"). Old am-yaml read it
+        // as the sequence item '--' with a misleading warning.
+        test aSecondDocumentStartMarkerIsLoud() {
+            var p: YamlParser = this.parse("---" + this.nl() + "---" + this.nl() + "id: p" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() > 0)
+        }
+
+        // a49: an INDENTED '---' is not a document marker (a marker counts
+        // only at column 0). Old am-yaml accepted it and parsed {id: p} with
+        // no warning; v1 rejects the file. Loud now.
+        test anIndentedDocumentStartMarkerIsNotAMarker() {
+            var p: YamlParser = this.parse("  ---" + this.nl() + "id: p" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() > 0)
+        }
+
+        // a53: an indented '...' is a plain scalar value, not a document-end
+        // marker. v1 reads {id=p, k=..., z=1}; old am-yaml took the '...' as
+        // a marker, nulled k and dropped z: 1.
+        test anIndentedDocumentEndMarkerIsAValue() {
+            var p: YamlParser = this.parse("id: p" + this.nl() + "k:" + this.nl() + "  ..." + this.nl() + "z: 1" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("id") == "p")
+            Assert.assertTrue(obj.getString("k") == "...")
+            Assert.assertTrue(obj.getString("z") == "1")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // flow1: a flow sequence spanning several lines. v1 reads
+        // {features=[a, b], id=p}; old am-yaml kept the string "[" and
+        // warned about (then dropped) the continuation lines.
+        test multiLineFlowSequence() {
+            var p: YamlParser = this.parse("features: [" + this.nl()
+                + "  \"a\"," + this.nl()
+                + "  \"b\"" + this.nl()
+                + "]" + this.nl()
+                + "id: p" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            var feats: YamlValue = obj.getValue("features")
+            Assert.assertTrue(feats.isArray())
+            var arr: YamlArray = feats.asArray()
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getString(0) == "a")
+            Assert.assertTrue(arr.getString(1) == "b")
+            Assert.assertTrue(obj.getString("id") == "p")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // flow0: a single-line flow sequence is a real array, not the string
+        // "[a, b]" (V2's array readers silently ignored the string form).
+        test singleLineFlowSequenceIsAnArray() {
+            var p: YamlParser = this.parse("features: [a, b]" + this.nl() + "id: p" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            var feats: YamlValue = obj.getValue("features")
+            Assert.assertTrue(feats.isArray())
+            var arr: YamlArray = feats.asArray()
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getString(0) == "a")
+            Assert.assertTrue(arr.getString(1) == "b")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        test flowSequenceWithQuotedItemsTrailingCommaAndComment() {
+            var p: YamlParser = this.parse("features: [\"x\", 'y',] # note" + this.nl() + "id: p" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            var arr: YamlArray = obj.getArray("features")
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getString(0) == "x")
+            Assert.assertTrue(arr.getString(1) == "y")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        test nestedFlowSequence() {
+            var p: YamlParser = this.parse("k: [[a], b]" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            var outer: YamlArray = obj.getArray("k")
+            Assert.assertEquals(2, outer.size())
+            var inner: YamlArray = outer.getArray(0)
+            Assert.assertEquals(1, inner.size())
+            Assert.assertTrue(inner.getString(0) == "a")
+            Assert.assertTrue(outer.getString(1) == "b")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // comment1: 'platforms:   # comment' followed by a block. Old am-yaml
+        // read the value as the string "# comment" and dropped the block;
+        // v1 reads the block.
+        test commentAfterAKeyBeforeABlock() {
+            var p: YamlParser = this.parse("platforms:   # comment" + this.nl()
+                + "  - id: x" + this.nl()
+                + "  - id: y" + this.nl()
+                + "id: p" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            var arr: YamlArray = obj.getArray("platforms")
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getObject(0).getString("id") == "x")
+            Assert.assertTrue(arr.getObject(1).getString("id") == "y")
+            Assert.assertTrue(obj.getString("id") == "p")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // sq1: '' inside a single-quoted scalar is an escaped quote (v1).
+        test singleQuotedScalarUnescapesADoubledQuote() {
+            var p: YamlParser = this.parse("k: 'it''s'" + this.nl())
+            var root = p.parse()
+            Assert.assertTrue(root.asObject().getString("k") == "it's")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // dq1: \" \\ \n \t inside a double-quoted scalar unescape as v1
+        // reads them.
+        test doubleQuotedScalarUnescapes() {
+            var p: YamlParser = this.parse("k: \"a\\\"b\\\\c\\nd\\te\"" + this.nl())
+            var root = p.parse()
+            var expected: String = "a\"b\\c" + this.nl() + "d" + String.fromBytes([9UB], "UTF-8") + "e"
+            Assert.assertTrue(root.asObject().getString("k") == expected)
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // qk2/qk1: a quoted key loses its quotes and unescapes, as v1 reads
+        // it ('"a\"b": 1' -> key a"b; '\e''f': g' -> key e'f).
+        test quotedKeysAreUnquotedAndUnescaped() {
+            var p: YamlParser = this.parse("\"a\\\"b\": 1" + this.nl())
+            var root = p.parse()
+            Assert.assertTrue(root.asObject().getString("a\"b") == "1")
+            Assert.assertEquals(0, p.warnings.getSize())
+            var p2: YamlParser = this.parse("'e''f': g" + this.nl())
+            var root2 = p2.parse()
+            Assert.assertTrue(root2.asObject().getString("e'f") == "g")
+            Assert.assertEquals(0, p2.warnings.getSize())
+        }
+
+        // A quoted scalar holding ' #' keeps it (the old indexOf(" #")
+        // comment strip cut inside quotes); a plain trailing comment still
+        // strips.
+        test commentStrippingIsQuoteAware() {
+            var p: YamlParser = this.parse("k: 'a # b'" + this.nl() + "j: value # note" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("k") == "a # b")
+            Assert.assertTrue(obj.getString("j") == "value")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // A flow sequence as a sequence item reads as a nested list (v1),
+        // not as the string "[a, b]".
+        test flowSequenceAsASequenceItem() {
+            var p: YamlParser = this.parse("- [a, b]" + this.nl() + "- c" + this.nl())
+            var root = p.parse()
+            var arr: YamlArray = root.asArray()
+            Assert.assertEquals(2, arr.size())
+            var inner: YamlArray = arr.getArray(0)
+            Assert.assertEquals(2, inner.size())
+            Assert.assertTrue(inner.getString(0) == "a")
+            Assert.assertTrue(arr.getString(1) == "c")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+    }
+}

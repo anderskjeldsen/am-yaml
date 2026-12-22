@@ -41,22 +41,51 @@ namespace Am.Yaml {
             // v1 (SnakeYAML) accepts it; the parser used to read it as a
             // sequence item ('--') and lose the whole document after it.
             this.skipEmptyAndCommentLines()
+            var result: YamlValue? = null
             if (this.parser.hasMore()) {
                 if (this.currentLineIsMarker("---")) {
                     this.consumeCurrentLine()
+                } else if (this.lineStartsWithMarkerWord("---")) {
+                    // #1548: '--- ' followed by inline content on the same
+                    // line. v1 reads a scalar or flow collection there
+                    // ('--- hello' -> "hello", '--- [a, b]' -> [a, b]) and
+                    // REJECTS a block mapping ('--- id: p'). Old am-yaml read
+                    // the whole line as a sequence item ('-- hello') in
+                    // silence. Anything after the inline value is left
+                    // unread, so warnOnUnreadContent below warns about it.
+                    var lineNo: Int = this.currentLine
+                    var line: String = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
+                    this.skipLineEnding()
+                    var content: String = this.stripComment(line.substring(3UI, (line.getLength() - 3).toUInt()).trim())
+                    if (content == "") {
+                        // '---   # comment' — just the marker with a comment.
+                    } else if (this.findMappingColon(content) >= 0) {
+                        this.warn("line " + lineNo.toString() + ": a block mapping cannot start on the '---' line ('"
+                            + content + "') — v1 rejects this file")
+                    } else if (content.startsWith("[")) {
+                        result = this.parseFlowSequence(content, lineNo)
+                    } else {
+                        result = this.parseScalar(content)
+                    }
                 }
             }
-            var result: YamlValue = this.parseValue(0)
+            if (result == null) {
+                result = this.parseValue(0)
+            }
             // Review M4: warn about anything parseValue left unread
             // instead of dropping it in silence.
             this.warnOnUnreadContent()
-            return result
+            return result!!
         }
 
         // True when the line the cursor is on is exactly the document
-        // marker `marker` ('---' or '...'), optionally followed by a
-        // comment. The whole line must be visible in the peek, so a long
-        // line is never mistaken for the short marker word.
+        // marker `marker` ('---' or '...') AT COLUMN 0, optionally followed
+        // by whitespace and a comment. The whole line must be visible in the
+        // peek, so a long line is never mistaken for the short marker word.
+        // #1548: the marker counts only at column 0 — the old trim() accepted
+        // an INDENTED '---' as a document start and an indented '...' as a
+        // document end, silently mis-parsing the file (YAML and v1 both read
+        // an indented marker as content or reject it).
         private fun currentLineIsMarker(marker: String): Bool {
             if (!this.parser.hasMore()) { return false }
             var peeked: String = this.parser.peek(256UI)
@@ -75,9 +104,37 @@ namespace Am.Yaml {
                 end = peeked.getLength()
             }
             var line: String = peeked.substring(0UI, end.toUInt())
-            var t: String = line.trim()
-            if (t == marker) { return true }
-            if (t.startsWith(marker + " #")) { return true }
+            // Column 0: the marker must be the first character of the line.
+            if (!line.startsWith(marker)) { return false }
+            var rest: String = line.substring(marker.getLength().toUInt(), (line.getLength() - marker.getLength()).toUInt())
+            var t: String = rest.trim()
+            if (t == "") { return true }
+            if (t.startsWith("#")) { return true }
+            return false
+        }
+
+        // True when the current line starts with `marker` followed by a
+        // space or tab — the marker word with INLINE content after it
+        // ('--- hello'). Used by parse() for v1's inline document content.
+        private fun lineStartsWithMarkerWord(marker: String): Bool {
+            if (!this.parser.hasMore()) { return false }
+            var peeked: String = this.parser.peek(256UI)
+            var end: Int = -1
+            var nlIdx: Int = peeked.indexOf("\n")
+            if (nlIdx >= 0) { end = nlIdx }
+            var crIdx: Int = peeked.indexOf("\r")
+            if (crIdx >= 0) {
+                if (end < 0 || crIdx < end) { end = crIdx }
+            }
+            if (end < 0) {
+                if (peeked.getLength() >= 256) { end = 256 } else { end = peeked.getLength() }
+            }
+            var line: String = peeked.substring(0UI, end.toUInt())
+            if (!line.startsWith(marker)) { return false }
+            if (line.getLength() <= marker.getLength()) { return false }
+            var next: UShort = line.characterAt(marker.getLength().toUInt())
+            if (next == YamlParser.space) { return true }
+            if (next == YamlParser.tab) { return true }
             return false
         }
 
@@ -87,37 +144,57 @@ namespace Am.Yaml {
             this.skipLineEnding()
         }
 
-        // Consumes a document-end marker line ('...') when the cursor is
-        // on one and remembers that the document ended. Every
+        // Consumes a document-boundary marker line when the cursor is on one and
+        // remembers that the document ended. '...' ends the document (review
+        // M3). A column-0 '---' after the first line starts a SECOND document,
+        // which v1 rejects ("expected a single document in the stream") — old
+        // am-yaml read it as a sequence item ('--') in silence (#1548, a38),
+        // so it now warns. Either way the line is consumed, the document is
+        // over, and parse() warns about anything that follows. Every
         // line-reading loop calls this after skipping blank and comment
-        // lines and breaks when it returns true, so a trailing '...' is
-        // accepted as the marker YAML defines instead of warned about as
-        // a non-mapping line (review M3). Content after the marker is
-        // left unread on purpose: parse() warns about it — a second
-        // document, which v1 rejects too.
+        // lines and breaks when it returns true.
         private fun consumeDocumentEndMarker(): Bool {
             if (this.documentEnded) { return true }
-            if (!this.currentLineIsMarker("...")) { return false }
-            this.consumeCurrentLine()
-            this.documentEnded = true
-            return true
+            if (this.currentLineIsMarker("...")) {
+                this.consumeCurrentLine()
+                this.documentEnded = true
+                return true
+            }
+            if (this.currentLineIsMarker("---")) {
+                this.warn("line " + this.currentLine.toString() + ": a second document start marker '---' — only one"
+                    + " document is read (v1 rejects this file)")
+                this.consumeCurrentLine()
+                this.documentEnded = true
+                return true
+            }
+            return false
         }
 
-        // The text of the line the cursor is on, up to the next line
-        // ending, without consuming anything. Truncated when the line is
-        // longer than the peek — only used for warning text.
+        // The text of the line the cursor is on, up to the next line ending,
+        // without consuming anything. #1548: scans in growing peeks so the
+        // warning text is the WHOLE line, not a 256-character prefix (a long
+        // line's tail used to be cut off — and a line of only spaces beyond
+        // the window looked empty).
         private fun peekCurrentLine(): String {
             if (!this.parser.hasMore()) { return "" }
-            var peeked: String = this.parser.peek(256UI)
-            var nlIdx: Int = peeked.indexOf("\n")
-            if (nlIdx >= 0) {
-                return peeked.substring(0UI, nlIdx.toUInt())
+            var window: Int = 256
+            var go: Bool = true
+            while (go) {
+                var peeked: String = this.parser.peek(window.toUInt())
+                var nlIdx: Int = peeked.indexOf("\n")
+                if (nlIdx >= 0) {
+                    return peeked.substring(0UI, nlIdx.toUInt())
+                }
+                var crIdx: Int = peeked.indexOf("\r")
+                if (crIdx >= 0) {
+                    return peeked.substring(0UI, crIdx.toUInt())
+                }
+                if (peeked.getLength() < window) {
+                    return peeked
+                }
+                window = window * 2
             }
-            var crIdx: Int = peeked.indexOf("\r")
-            if (crIdx >= 0) {
-                return peeked.substring(0UI, crIdx.toUInt())
-            }
-            return peeked
+            return ""
         }
 
         // Review M4: parseValue can return with content still unread — a
@@ -223,21 +300,35 @@ namespace Am.Yaml {
         }
 
         // First non-space/tab char on the current line, or newline (10) if the
-        // line is blank. Does not advance the parser.
+        // line is blank or holds only whitespace. Does not advance the parser.
+        // #1548 (b03): scans in GROWING peeks so a line longer than one peek
+        // window is still read to its end — a whitespace-only line of 128+
+        // characters used to look like content (the old fixed 128 peek ran
+        // out), end the enclosing mapping, and then be dropped in silence.
         private fun peekFirstNonSpaceOnLine(): UShort {
-            var peeked = this.parser.peek(128UI)
-            var i = 0
-            while (i < peeked.getLength()) {
-                var ch = peeked.characterAt(i.toUInt())
-                if (ch == YamlParser.newLine || ch == YamlParser.carriageReturn) {
+            var window: Int = 128
+            var go: Bool = true
+            while (go) {
+                var peeked: String = this.parser.peek(window.toUInt())
+                var i: Int = 0
+                while (i < peeked.getLength()) {
+                    var ch: UShort = peeked.characterAt(i.toUInt())
+                    if (ch == YamlParser.newLine || ch == YamlParser.carriageReturn) {
+                        return YamlParser.newLine
+                    }
+                    if (ch != YamlParser.space && ch != YamlParser.tab) {
+                        return ch
+                    }
+                    i = i + 1
+                }
+                if (peeked.getLength() < window) {
+                    // The peek reached the end of the input: the rest of the
+                    // line is all whitespace.
                     return YamlParser.newLine
                 }
-                if (ch != YamlParser.space && ch != YamlParser.tab) {
-                    return ch
-                }
-                i = i + 1
+                window = window * 2
             }
-            return 0US
+            return YamlParser.newLine
         }
 
         private fun isNumberString(s: String): Bool {
@@ -342,6 +433,345 @@ namespace Am.Yaml {
             return -1
         }
 
+        // Strips a YAML comment from `text`: a '#' at the start or preceded
+        // by a space/tab, OUTSIDE any quoted span. Quote-aware so
+        // `k: 'a # b'` keeps its '#' (the old indexOf(" #") cut inside
+        // quotes) and `key:   # comment` yields "" — which processMappingLine
+        // then reads as a key whose value is a nested block, as v1 does
+        // (#1548, comment1). A quote opens a span at the start of the text; in flow
+        // context (a '[...]' value, or a continuation line of one) it also
+        // opens at a flow token start (after '[', ',', space, tab), so
+        // `k: ["a # b"]` keeps its '#' too. Elsewhere a mid-word quote stays
+        // literal, matching findMappingColon's token-start rule.
+        private fun stripComment(text: String): String {
+            var flow: Bool = false
+            if (text.getLength() > 0) {
+                if (text.characterAt(0UI) == 91US) { flow = true }
+            }
+            return this.stripCommentMode(text, flow)
+        }
+
+        // Comment strip for a continuation line of a multi-line flow
+        // sequence: always flow context, whatever the line itself starts
+        // with (#1548).
+        private fun stripFlowLineComment(text: String): String {
+            return this.stripCommentMode(text, true)
+        }
+
+        private fun stripCommentMode(text: String, flow: Bool): String {
+            var len: Int = text.getLength()
+            var inSingle: Bool = false
+            var inDouble: Bool = false
+            var i: Int = 0
+            while (i < len) {
+                var ch: UShort = text.characterAt(i.toUInt())
+                if (inDouble) {
+                    if (ch == 92US) {
+                        i = i + 1
+                    } else if (ch == 34US) {
+                        inDouble = false
+                    }
+                } else if (inSingle) {
+                    if (ch == 39US) {
+                        var doubled: Bool = false
+                        if (i + 1 < len) {
+                            if (text.characterAt((i + 1).toUInt()) == 39US) { doubled = true }
+                        }
+                        if (doubled) {
+                            i = i + 1
+                        } else {
+                            inSingle = false
+                        }
+                    }
+                } else if (ch == 34US || ch == 39US) {
+                    var opens: Bool = false
+                    if (i == 0) { opens = true }
+                    if (flow) {
+                        if (this.flowTokenStart(text, i)) { opens = true }
+                    }
+                    if (opens) {
+                        if (ch == 34US) {
+                            inDouble = true
+                        } else {
+                            inSingle = true
+                        }
+                    }
+                } else if (ch == YamlParser.hash) {
+                    if (i == 0) { return "" }
+                    var prev: UShort = text.characterAt((i - 1).toUInt())
+                    if (prev == YamlParser.space || prev == YamlParser.tab) {
+                        return text.substring(0UI, i.toUInt()).trim()
+                    }
+                }
+                i = i + 1
+            }
+            return text
+        }
+
+        // '' -> ' inside a single-quoted scalar — YAML's only single-quote
+        // escape, and what v1 reads (#1548, sq1).
+        private fun unescapeSingleQuoted(inner: String): String {
+            var out: StringBuilder = new StringBuilder()
+            var i: Int = 0
+            var len: Int = inner.getLength()
+            while (i < len) {
+                var ch: UShort = inner.characterAt(i.toUInt())
+                if (ch == 39US && i + 1 < len) {
+                    if (inner.characterAt((i + 1).toUInt()) == 39US) {
+                        out.addChar(39US)
+                        i = i + 2
+                    } else {
+                        out.addChar(ch)
+                        i = i + 1
+                    }
+                } else {
+                    out.addChar(ch)
+                    i = i + 1
+                }
+            }
+            return out.toString()
+        }
+
+        // \" -> ", \\ -> \, \n -> LF, \t -> TAB, \r -> CR inside a
+        // double-quoted scalar, as v1 reads them (#1548, dq1). An unknown
+        // escape keeps both characters (lenient; v1 rejects it).
+        private fun unescapeDoubleQuoted(inner: String): String {
+            var out: StringBuilder = new StringBuilder()
+            var i: Int = 0
+            var len: Int = inner.getLength()
+            while (i < len) {
+                var ch: UShort = inner.characterAt(i.toUInt())
+                if (ch == 92US && i + 1 < len) {
+                    var next: UShort = inner.characterAt((i + 1).toUInt())
+                    if (next == 34US) {
+                        out.addChar(34US)
+                        i = i + 2
+                    } else if (next == 92US) {
+                        out.addChar(92US)
+                        i = i + 2
+                    } else if (next == 110US) {
+                        out.addChar(10US)
+                        i = i + 2
+                    } else if (next == 116US) {
+                        out.addChar(9US)
+                        i = i + 2
+                    } else if (next == 114US) {
+                        out.addChar(13US)
+                        i = i + 2
+                    } else {
+                        out.addChar(ch)
+                        i = i + 1
+                    }
+                } else {
+                    out.addChar(ch)
+                    i = i + 1
+                }
+            }
+            return out.toString()
+        }
+
+        // A mapping key, unquoted and unescaped as v1 reads it (#1548): old
+        // am-yaml kept the quotes ('"a\"b": 1' gave the key '"a\"b"'; v1
+        // gives 'a"b').
+        private fun parseKey(rawKey: String): String {
+            var key: String = rawKey.trim()
+            var len: Int = key.getLength()
+            if (len >= 2) {
+                var firstCh: UShort = key.characterAt(0UI)
+                var lastCh: UShort = key.characterAt((len - 1).toUInt())
+                if (firstCh == 34US && lastCh == 34US) {
+                    return this.unescapeDoubleQuoted(key.substring(1UI, (len - 2).toUInt()))
+                }
+                if (firstCh == 39US && lastCh == 39US) {
+                    return this.unescapeSingleQuoted(key.substring(1UI, (len - 2).toUInt()))
+                }
+            }
+            return key
+        }
+
+        // True when a quote at `i` opens a quoted span in FLOW context: at
+        // the start of the text or right after '[', ',', a space or a tab.
+        // An apostrophe in a plain word ("[it's]") stays literal.
+        private fun flowTokenStart(text: String, i: Int): Bool {
+            if (i == 0) { return true }
+            var prev: UShort = text.characterAt((i - 1).toUInt())
+            if (prev == 91US) { return true }
+            if (prev == 44US) { return true }
+            if (prev == 32US) { return true }
+            if (prev == 9US) { return true }
+            return false
+        }
+
+        // The index of the ']' matching the '[' at `openIdx`, or -1 when the
+        // sequence is not closed in `text`. Quote-aware (a quote opens a span
+        // only at a flow token start, so "[it's]" keeps its apostrophe
+        // literal); nested '[' depth is tracked.
+        private fun flowCloseIndex(text: String, openIdx: Int): Int {
+            var depth: Int = 0
+            var inSingle: Bool = false
+            var inDouble: Bool = false
+            var i: Int = openIdx
+            var len: Int = text.getLength()
+            while (i < len) {
+                var ch: UShort = text.characterAt(i.toUInt())
+                if (inDouble) {
+                    if (ch == 92US) {
+                        i = i + 1
+                    } else if (ch == 34US) {
+                        inDouble = false
+                    }
+                } else if (inSingle) {
+                    if (ch == 39US) {
+                        var doubled: Bool = false
+                        if (i + 1 < len) {
+                            if (text.characterAt((i + 1).toUInt()) == 39US) { doubled = true }
+                        }
+                        if (doubled) {
+                            i = i + 1
+                        } else {
+                            inSingle = false
+                        }
+                    }
+                } else if (ch == 34US || ch == 39US) {
+                    if (this.flowTokenStart(text, i)) {
+                        if (ch == 34US) {
+                            inDouble = true
+                        } else {
+                            inSingle = true
+                        }
+                    }
+                } else if (ch == 91US) {
+                    depth = depth + 1
+                } else if (ch == 93US) {
+                    depth = depth - 1
+                    if (depth == 0) { return i }
+                }
+                i = i + 1
+            }
+            return -1
+        }
+
+        // True when `text` (starting with '[') holds a complete flow
+        // sequence: the outer brackets balance outside quoted spans.
+        private fun flowSequenceComplete(text: String): Bool {
+            if (text.getLength() == 0) { return false }
+            if (text.characterAt(0UI) != 91US) { return false }
+            return this.flowCloseIndex(text, 0) >= 0
+        }
+
+        // One item of a flow sequence: a nested flow sequence, or a scalar.
+        // A flow mapping '{...}' is not supported — it warns and is kept as
+        // text (v1 reads it; no package.yml uses it) (#1548).
+        private fun parseFlowItem(itemText: String, lineNo: Int): YamlValue {
+            if (itemText.startsWith("[")) {
+                return this.parseFlowSequence(itemText, lineNo)
+            }
+            if (itemText.startsWith("{")) {
+                this.warn("line " + lineNo.toString() + ": flow mappings '{...}' are not supported — the item is kept as text: '"
+                    + itemText + "'")
+                return YamlValue.fromString(itemText)
+            }
+            return this.parseScalar(itemText)
+        }
+
+        // Parses a flow sequence text ('[a, "b", [c]]') into a YamlArray
+        // (#1548). Old am-yaml kept the text as a plain STRING — so V2's
+        // array readers silently ignored 'key: [a, b]' — and warned about
+        // (then dropped) the continuation lines of a multi-line sequence;
+        // v1 reads a real list in both forms. An unclosed sequence warns and
+        // parses what is there; content after the closing ']' warns.
+        private fun parseFlowSequence(text: String, lineNo: Int): YamlValue {
+            var arr: YamlArray = new YamlArray()
+            var len: Int = text.getLength()
+            var closeIdx: Int = this.flowCloseIndex(text, 0)
+            var inner: String = ""
+            if (closeIdx < 0) {
+                this.warn("line " + lineNo.toString() + ": unclosed flow sequence '" + text + "' — v1 rejects this file")
+                if (len > 1) {
+                    inner = text.substring(1UI, (len - 1).toUInt())
+                }
+            } else {
+                if (closeIdx > 1) {
+                    inner = text.substring(1UI, (closeIdx - 1).toUInt())
+                }
+                if (closeIdx + 1 < len) {
+                    var tail: String = text.substring((closeIdx + 1).toUInt(), (len - closeIdx - 1).toUInt()).trim()
+                    if (tail != "") {
+                        this.warn("line " + lineNo.toString() + ": content after the flow sequence is being IGNORED: '" + tail + "'")
+                    }
+                }
+            }
+            // Split the inner text at top-level commas (quote- and
+            // bracket-depth-aware).
+            var item: StringBuilder = new StringBuilder()
+            var depth: Int = 0
+            var inSingle: Bool = false
+            var inDouble: Bool = false
+            var i: Int = 0
+            var innerLen: Int = inner.getLength()
+            while (i <= innerLen) {
+                var split: Bool = false
+                if (i == innerLen) {
+                    split = true
+                } else {
+                    var ch: UShort = inner.characterAt(i.toUInt())
+                    if (inDouble) {
+                        item.addChar(ch)
+                        if (ch == 92US && i + 1 < innerLen) {
+                            item.addChar(inner.characterAt((i + 1).toUInt()))
+                            i = i + 1
+                        } else if (ch == 34US) {
+                            inDouble = false
+                        }
+                    } else if (inSingle) {
+                        item.addChar(ch)
+                        if (ch == 39US) {
+                            if (i + 1 < innerLen) {
+                                if (inner.characterAt((i + 1).toUInt()) == 39US) {
+                                    item.addChar(39US)
+                                    i = i + 1
+                                } else {
+                                    inSingle = false
+                                }
+                            } else {
+                                inSingle = false
+                            }
+                        }
+                    } else if (ch == 34US || ch == 39US) {
+                        if (this.flowTokenStart(inner, i)) {
+                            item.addChar(ch)
+                            if (ch == 34US) {
+                                inDouble = true
+                            } else {
+                                inSingle = true
+                            }
+                        } else {
+                            item.addChar(ch)
+                        }
+                    } else if (ch == 91US || ch == 123US) {
+                        depth = depth + 1
+                        item.addChar(ch)
+                    } else if (ch == 93US || ch == 125US) {
+                        depth = depth - 1
+                        item.addChar(ch)
+                    } else if (ch == 44US && depth == 0) {
+                        split = true
+                    } else {
+                        item.addChar(ch)
+                    }
+                }
+                if (split) {
+                    var itemText: String = item.toString().trim()
+                    item.clear()
+                    if (itemText != "") {
+                        arr.addValue(this.parseFlowItem(itemText, lineNo))
+                    }
+                }
+                i = i + 1
+            }
+            return YamlValue.fromArray(arr)
+        }
+
         private fun parseScalar(raw: String): YamlValue {
             var len = raw.getLength()
             // Guard-then-read: keeps the char reads out of compound conditions
@@ -353,9 +783,13 @@ namespace Am.Yaml {
                 lastCh = raw.characterAt((len - 1).toUInt())
             }
             if (len >= 2 && firstCh == 34US && lastCh == 34US) {
-                return YamlValue.fromString(raw.substring(1UI, (len - 2).toUInt()))
+                // #1548: unescape \" \\ \n \t \r as v1 does; old am-yaml kept
+                // the backslash sequences literally.
+                return YamlValue.fromString(this.unescapeDoubleQuoted(raw.substring(1UI, (len - 2).toUInt())))
             } else if (len >= 2 && firstCh == 39US && lastCh == 39US) {
-                return YamlValue.fromString(raw.substring(1UI, (len - 2).toUInt()))
+                // #1548: '' inside a single-quoted scalar is an escaped
+                // quote, as v1 reads it; old am-yaml kept both quotes.
+                return YamlValue.fromString(this.unescapeSingleQuoted(raw.substring(1UI, (len - 2).toUInt())))
             } else if (raw == "true" || raw == "yes" || raw == "on") {
                 return YamlValue.fromBool(true)
             } else if (raw == "false" || raw == "no" || raw == "off") {
@@ -438,7 +872,7 @@ namespace Am.Yaml {
             } else if (colonPos == trimmed.getLength() - 1) {
                 // "key:" with nothing after — value is a nested block
                 var obj = new YamlObject()
-                var key = trimmed.substring(0UI, colonPos.toUInt()).trim()
+                var key = this.parseKey(trimmed.substring(0UI, colonPos.toUInt()))
                 var childIndent = indent + 2
                 this.skipEmptyAndCommentLines()
                 if (this.parser.hasMore() && this.peekIndent() >= childIndent) {
@@ -485,22 +919,33 @@ namespace Am.Yaml {
             }
         }
 
+        // The indent of the current line: leading spaces count 1, a tab counts 2.
+        // #1548: scans in growing peeks like peekFirstNonSpaceOnLine, so a
+        // line indented more than 128 columns gets its true indent.
         private fun peekIndent(): Int {
-            var peeked = this.parser.peek(128UI)
-            var count = 0
-            var i = 0
-            while (i < peeked.getLength()) {
-                var ch = peeked.characterAt(i.toUInt())
-                if (ch == 32US) {
-                    count = count + 1
-                } else if (ch == 9US) {
-                    count = count + 2
-                } else {
-                    break
+            var window: Int = 128
+            var go: Bool = true
+            while (go) {
+                var peeked: String = this.parser.peek(window.toUInt())
+                var count: Int = 0
+                var i: Int = 0
+                while (i < peeked.getLength()) {
+                    var ch: UShort = peeked.characterAt(i.toUInt())
+                    if (ch == 32US) {
+                        count = count + 1
+                    } else if (ch == 9US) {
+                        count = count + 2
+                    } else {
+                        return count
+                    }
+                    i = i + 1
                 }
-                i = i + 1
+                if (peeked.getLength() < window) {
+                    return count
+                }
+                window = window * 2
             }
-            return count
+            return 0
         }
 
         // True when the next line is a '- ' item exactly at `column`: a
@@ -577,10 +1022,20 @@ namespace Am.Yaml {
                 return
             }
 
-            var key = line.substring(0UI, colonPos.toUInt()).trim()
+            var key = this.parseKey(line.substring(0UI, colonPos.toUInt()))
 
-            if (colonPos + 1 >= line.getLength()) {
-                // "key:" — value is nested block
+            var rest: String = ""
+            if (colonPos + 1 < line.getLength()) {
+                var afterColon: Int = colonPos + 1
+                var restLen: Int = line.getLength() - afterColon
+                rest = this.stripComment(line.substring(afterColon.toUInt(), restLen.toUInt()).trim())
+            }
+
+            if (rest == "") {
+                // "key:" — possibly with only a comment after it (#1548:
+                // 'platforms:   # comment' used to read the value as the
+                // string "# comment" and drop the block that followed; v1
+                // reads the block). Value is a nested block.
                 var childIndent = indent + 2
                 this.skipEmptyAndCommentLines()
                 if (this.parser.hasMore() && this.peekIndent() >= childIndent) {
@@ -595,14 +1050,19 @@ namespace Am.Yaml {
                 } else {
                     obj.putNull(key)
                 }
-            } else {
-                var afterColon = colonPos + 1
-                var restLen = line.getLength() - afterColon
-                var rest = line.substring(afterColon.toUInt(), restLen.toUInt()).trim()
-                var hashIdx = rest.indexOf(" #")
-                if (hashIdx >= 0) {
-                    rest = rest.substring(0UI, hashIdx.toUInt()).trim()
+            } else if (rest.startsWith("[")) {
+                // #1548: a flow sequence, on one line or spanning several.
+                // Old am-yaml kept the text as a plain string (V2's array
+                // readers silently ignored 'key: [a, b]') and warned about
+                // the continuation lines; v1 reads a real list.
+                var flowText: String = rest
+                while (!this.flowSequenceComplete(flowText) && this.parser.hasMore()) {
+                    var cont: String = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
+                    this.skipLineEnding()
+                    flowText = flowText + " " + this.stripFlowLineComment(cont.trim())
                 }
+                obj.putValue(key, this.parseFlowSequence(flowText, lineNo))
+            } else {
                 obj.putValue(key, this.parseScalar(rest))
             }
         }
@@ -687,17 +1147,14 @@ namespace Am.Yaml {
                 var itemLineNo: Int = this.currentLine
                 var line = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
                 this.skipLineEnding()
-                var trimmed = line.trim()
 
                 // Strip a trailing ` # comment` (YAML starts a comment at '#'
-                // only when it is preceded by whitespace). Do this before the
-                // colon check below so a comment containing ':' is not mistaken
-                // for an inline mapping, and so scalar items like
+                // only when it is preceded by whitespace), quote-aware so a
+                // '#' inside a quoted item survives (#1548). Do this before
+                // the colon check below so a comment containing ':' is not
+                // mistaken for an inline mapping, and so scalar items like
                 // `- -pthread   # note` yield just `-pthread`.
-                var seqHashIdx = trimmed.indexOf(" #")
-                if (seqHashIdx >= 0) {
-                    trimmed = trimmed.substring(0UI, seqHashIdx.toUInt()).trim()
-                }
+                var trimmed = this.stripComment(line.trim())
 
                 if (trimmed.getLength() == 0) {
                     // Value is a nested block at next indent
@@ -732,6 +1189,10 @@ namespace Am.Yaml {
                             }
                         }
                         arr.addValue(YamlValue.fromObject(itemObj))
+                    } else if (trimmed.startsWith("[")) {
+                        // #1548: a flow sequence as a sequence item reads as
+                        // a nested list (v1), not as the string "[a, b]".
+                        arr.addValue(this.parseFlowSequence(trimmed, itemLineNo))
                     } else {
                         arr.addValue(this.parseScalar(trimmed))
                     }
@@ -753,17 +1214,11 @@ namespace Am.Yaml {
             }
         }
 
+        // The first non-space/tab char on the current line (newline for a blank
+        // line). Same scan as peekFirstNonSpaceOnLine — one implementation,
+        // so the two cannot drift (#1548).
         private fun peekNonSpaceChar(): UShort {
-            var peeked = this.parser.peek(128UI)
-            var i = 0
-            while (i < peeked.getLength()) {
-                var ch = peeked.characterAt(i.toUInt())
-                if (ch != 32US && ch != 9US) {
-                    return ch
-                }
-                i = i + 1
-            }
-            return 0US
+            return this.peekFirstNonSpaceOnLine()
         }
     }
 }
