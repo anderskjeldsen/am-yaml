@@ -25,13 +25,121 @@ namespace Am.Yaml {
         // default branch into `latest`).
         var warnings: List<String> = new List<String>()
 
+        // Set when a document-end marker ('...') was consumed. Every
+        // line-reading loop breaks on it, and parse() still warns about
+        // any content that follows it (a second document, which v1
+        // rejects too) — review M3/M4.
+        private var documentEnded: Bool = false
+
         // 1-based number of the line the cursor is on. Every newline
         // consumption goes through skipOneLineEndingChar, so the count
         // stays exact across blank lines, comments and CRLF pairs.
         private var currentLine: Int = 1
 
         fun parse(): YamlValue {
-            return this.parseValue(0)
+            // Review M3: a leading '---' is YAML's document-start marker.
+            // v1 (SnakeYAML) accepts it; the parser used to read it as a
+            // sequence item ('--') and lose the whole document after it.
+            this.skipEmptyAndCommentLines()
+            if (this.parser.hasMore()) {
+                if (this.currentLineIsMarker("---")) {
+                    this.consumeCurrentLine()
+                }
+            }
+            var result: YamlValue = this.parseValue(0)
+            // Review M4: warn about anything parseValue left unread
+            // instead of dropping it in silence.
+            this.warnOnUnreadContent()
+            return result
+        }
+
+        // True when the line the cursor is on is exactly the document
+        // marker `marker` ('---' or '...'), optionally followed by a
+        // comment. The whole line must be visible in the peek, so a long
+        // line is never mistaken for the short marker word.
+        private fun currentLineIsMarker(marker: String): Bool {
+            if (!this.parser.hasMore()) { return false }
+            var peeked: String = this.parser.peek(256UI)
+            var end: Int = -1
+            var nlIdx: Int = peeked.indexOf("\n")
+            if (nlIdx >= 0) { end = nlIdx }
+            var crIdx: Int = peeked.indexOf("\r")
+            if (crIdx >= 0) {
+                if (end < 0 || crIdx < end) { end = crIdx }
+            }
+            if (end < 0) {
+                // No line ending within the peek: either the peek reached
+                // the end of the input (the whole line is visible) or the
+                // line is longer than the peek and cannot be the marker.
+                if (peeked.getLength() >= 256) { return false }
+                end = peeked.getLength()
+            }
+            var line: String = peeked.substring(0UI, end.toUInt())
+            var t: String = line.trim()
+            if (t == marker) { return true }
+            if (t.startsWith(marker + " #")) { return true }
+            return false
+        }
+
+        // Consumes the line the cursor is on, line ending included.
+        private fun consumeCurrentLine() {
+            this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
+            this.skipLineEnding()
+        }
+
+        // Consumes a document-end marker line ('...') when the cursor is
+        // on one and remembers that the document ended. Every
+        // line-reading loop calls this after skipping blank and comment
+        // lines and breaks when it returns true, so a trailing '...' is
+        // accepted as the marker YAML defines instead of warned about as
+        // a non-mapping line (review M3). Content after the marker is
+        // left unread on purpose: parse() warns about it — a second
+        // document, which v1 rejects too.
+        private fun consumeDocumentEndMarker(): Bool {
+            if (this.documentEnded) { return true }
+            if (!this.currentLineIsMarker("...")) { return false }
+            this.consumeCurrentLine()
+            this.documentEnded = true
+            return true
+        }
+
+        // The text of the line the cursor is on, up to the next line
+        // ending, without consuming anything. Truncated when the line is
+        // longer than the peek — only used for warning text.
+        private fun peekCurrentLine(): String {
+            if (!this.parser.hasMore()) { return "" }
+            var peeked: String = this.parser.peek(256UI)
+            var nlIdx: Int = peeked.indexOf("\n")
+            if (nlIdx >= 0) {
+                return peeked.substring(0UI, nlIdx.toUInt())
+            }
+            var crIdx: Int = peeked.indexOf("\r")
+            if (crIdx >= 0) {
+                return peeked.substring(0UI, crIdx.toUInt())
+            }
+            return peeked
+        }
+
+        // Review M4: parseValue can return with content still unread — a
+        // deeper-indented line ends a top-level mapping (`description:
+        // some` followed by an indented continuation lost the
+        // `dependencies:` that came after it, and the load succeeded
+        // without fetching anything), a plain scalar reads one line only,
+        // a multi-line flow collection loses its continuation. v1 reads
+        // or errors on all of those; dropping them in silence gave exit 0
+        // with half a package.yml. Anything non-blank and non-comment
+        // left over is therefore a warning with the line number and
+        // text, and V2's package loader fails the load on it. Multi-line
+        // scalars and flow collections are NOT implemented here — loud
+        // is enough.
+        private fun warnOnUnreadContent() {
+            this.skipEmptyAndCommentLines()
+            if (!this.parser.hasMore()) { return }
+            var lineNo: Int = this.currentLine
+            var text: String = this.peekCurrentLine().trim()
+            if (text.getLength() == 0) { return }
+            this.warn("line " + lineNo.toString() + ": content the parser did not read is being IGNORED: '"
+                + text + "'. Fix the indentation or the syntax — v1 reads or rejects this.")
         }
 
         private fun skipLine() {
@@ -94,9 +202,16 @@ namespace Am.Yaml {
                     // comments at any indent, so peek past the leading whitespace:
                     // if the first non-blank char is '#', drop the whole line;
                     // otherwise it is real indented content — stop here so indent
-                    // detection sees it.
+                    // detection sees it. A line holding ONLY whitespace is blank,
+                    // not content: it is skipped like an empty line. It used to
+                    // stop the skip here, which ended the enclosing sequence at
+                    // the blank line and silently dropped every item after it —
+                    // a real package.yml lost its second buildTarget that way
+                    // (review 2, env scan).
                     var firstNonSpace = this.peekFirstNonSpaceOnLine()
                     if (firstNonSpace == YamlParser.hash) {
+                        this.skipLine()
+                    } else if (firstNonSpace == YamlParser.newLine) {
                         this.skipLine()
                     } else {
                         go = false
@@ -165,6 +280,12 @@ namespace Am.Yaml {
         // `- don't stop: now` are mappings again, as the pre-#843 parser
         // read them. Accepted consequence, per the spec: `- echo "a: b"`
         // is a mapping (key `echo "a`), because that quote is mid-token.
+        // Inside a single-quoted span '' is an ESCAPED quote, not the end
+        // of the span (review M1): with the start-of-token rule the second
+        // ' of '' used to close the span and the third could not reopen
+        // it, so `- 'it''s: x'` was read as a mapping. Inside a
+        // double-quoted span a backslash escapes the next character
+        // ((\" among others), as below.
         // Returns the index of that colon in `s`, or -1 when the line has no
         // mapping colon -- a plain scalar such as `- /a:/b:ro`,
         // `- https://x` or `- C:\x` (#843). One helper for every place that
@@ -188,7 +309,19 @@ namespace Am.Yaml {
                     }
                 } else if (inSingle) {
                     if (ch == 39US) {
-                        inSingle = false
+                        // '' inside a single-quoted span is an escaped
+                        // quote: skip both and stay in the span (review M1).
+                        var doubled: Bool = false
+                        if (i + 1 < len) {
+                            if (s.characterAt((i + 1).toUInt()) == 39US) {
+                                doubled = true
+                            }
+                        }
+                        if (doubled) {
+                            i = i + 1
+                        } else {
+                            inSingle = false
+                        }
                     }
                 } else if (i == 0 && ch == 34US) {
                     inDouble = true
@@ -243,6 +376,12 @@ namespace Am.Yaml {
                 return YamlValue.fromNull()
             }
 
+            // A document-end marker where a value is expected ends the
+            // document (review M3).
+            if (this.consumeDocumentEndMarker()) {
+                return YamlValue.fromNull()
+            }
+
             var c = this.peekNonSpaceChar()
 
             // Sequence at this indent
@@ -269,6 +408,9 @@ namespace Am.Yaml {
                 while (this.parser.hasMore()) {
                     this.skipEmptyAndCommentLines()
                     if (!this.parser.hasMore()) {
+                        break
+                    }
+                    if (this.consumeDocumentEndMarker()) {
                         break
                     }
 
@@ -311,6 +453,9 @@ namespace Am.Yaml {
                 while (this.parser.hasMore()) {
                     this.skipEmptyAndCommentLines()
                     if (!this.parser.hasMore()) {
+                        break
+                    }
+                    if (this.consumeDocumentEndMarker()) {
                         break
                     }
 
@@ -373,6 +518,27 @@ namespace Am.Yaml {
             return this.peekNonSpaceChar() == YamlParser.dash
         }
 
+        // Review M3: may the text before a colon be a key that lost its
+        // space after the colon? Letters, digits, '_' and '-' and '.'
+        // only — never a quoted string ('"foo:bar"', "'a:b'") or a URL
+        // (refused separately, by the '//' after the colon).
+        private fun isPlausibleKey(s: String): Bool {
+            var len: Int = s.getLength()
+            if (len == 0) { return false }
+            var i = 0
+            while (i < len) {
+                var ch: UShort = s.characterAt(i.toUInt())
+                var ok: Bool = false
+                if (ch >= 48US && ch <= 57US) { ok = true }
+                if (ch >= 65US && ch <= 90US) { ok = true }
+                if (ch >= 97US && ch <= 122US) { ok = true }
+                if (ch == 95US || ch == 45US || ch == 46US) { ok = true }
+                if (!ok) { return false }
+                i = i + 1
+            }
+            return true
+        }
+
         // `keyColumn` is the real column the key starts at. `lineNo` is the
         // 1-based number of the line in the document, for warnings.
         private fun processMappingLine(line: String, indent: Int, keyColumn: Int, obj: YamlObject, lineNo: Int) {
@@ -387,11 +553,25 @@ namespace Am.Yaml {
                 // lenient and skips the line, as before.
                 var msg: String = "line " + lineNo.toString() + ": expected 'key: value' but found '" + line + "'"
                 var colonIdx: Int = line.indexOf(":")
-                if (colonIdx >= 0 && colonIdx + 1 < line.getLength()) {
-                    // The line has a colon without a following space:
-                    // suggest the fix (`tag:v1` -> `tag: v1`).
-                    msg = msg + "; did you mean '" + line.substring(0UI, (colonIdx + 1).toUInt()) + " "
-                        + line.substring((colonIdx + 1).toUInt(), (line.getLength() - colonIdx - 1).toUInt()) + "'?"
+                if (colonIdx > 0 && colonIdx + 1 < line.getLength()) {
+                    // The line has a colon without a following space.
+                    // Review M3: suggest the fix (`tag:v1` -> `tag: v1`)
+                    // only when the text before the colon is a plausible
+                    // key — letters, digits, '_', '-' and '.' — and the
+                    // text after it is not a URL scheme ('https://x').
+                    // Never for a quoted string or a URL.
+                    var prefix: String = line.substring(0UI, colonIdx.toUInt())
+                    var rest: String = line.substring((colonIdx + 1).toUInt(), (line.getLength() - colonIdx - 1).toUInt())
+                    var plausible: Bool = this.isPlausibleKey(prefix)
+                    if (plausible) {
+                        if (rest.startsWith("//")) {
+                            plausible = false
+                        }
+                    }
+                    if (plausible) {
+                        msg = msg + "; did you mean '" + line.substring(0UI, (colonIdx + 1).toUInt()) + " "
+                            + line.substring((colonIdx + 1).toUInt(), (line.getLength() - colonIdx - 1).toUInt()) + "'?"
+                    }
                 }
                 this.warn(msg)
                 return
@@ -442,6 +622,9 @@ namespace Am.Yaml {
                 if (!this.parser.hasMore()) {
                     break
                 }
+                if (this.consumeDocumentEndMarker()) {
+                    break
+                }
 
                 var currentIndent = this.peekIndent()
                 if (currentIndent < indent) {
@@ -458,13 +641,14 @@ namespace Am.Yaml {
                     // indent cannot belong to the sequence -- a sibling item
                     // must start with '-', and a real dedent to the parent
                     // would have indent < this level and broken out above.
-                    // So this is a MALFORMED line that we are about to drop
-                    // in silence. That is exactly what happens when a field
-                    // meant to nest under a `- id:` item is indented with a
-                    // single tab: peekIndent scores a tab as 2, the same as a
-                    // 2-space sequence, so `gccCommand:` lands level with the
-                    // dash and vanishes with no error and a mystery default.
-                    // Warn, naming the line, instead of hiding it.
+                    // So this is a MALFORMED line. It used to be dropped in
+                    // silence, and worse: only its indentation was consumed,
+                    // so the enclosing loop re-read it at a shallower indent
+                    // and silently added it as a key of the PARENT mapping —
+                    // the warning below claimed it was ignored while the
+                    // parse kept it. Now the line is warned about (whatever
+                    // its shape) and consumed whole, so it is genuinely
+                    // ignored (review M4).
                     var strayPeek: String = this.parser.peek(80UI)
                     var strayLine: String = strayPeek
                     var nlIdx: Int = strayPeek.indexOf("\n")
@@ -472,7 +656,7 @@ namespace Am.Yaml {
                         strayLine = strayPeek.substring(0UI, nlIdx.toUInt())
                     }
                     var strayTrim: String = strayLine.trim()
-                    if (warnStray && strayTrim.getLength() > 0 && strayTrim.indexOf(":") >= 0) {
+                    if (warnStray && strayTrim.getLength() > 0) {
                         this.warn("line " + this.currentLine.toString() + ": a line indented level with the '- ' it"
                             + " should nest under is being IGNORED: '"
                             + strayTrim + "'. Indent it deeper than the dash"
@@ -480,9 +664,9 @@ namespace Am.Yaml {
                             + " -- use 4 spaces or 2-spaces-plus-a-tab).")
                     }
                     if (warnStray) {
-                        // As before compact sequences: the stray line's
-                        // indentation is consumed before the sequence ends.
-                        this.skipSpaces()
+                        // Consume the whole line, not just its indentation:
+                        // no enclosing loop may re-read it (review M4).
+                        this.skipLine()
                     }
                     break
                 }
@@ -530,6 +714,9 @@ namespace Am.Yaml {
                         while (this.parser.hasMore()) {
                             this.skipEmptyAndCommentLines()
                             if (!this.parser.hasMore()) {
+                                break
+                            }
+                            if (this.consumeDocumentEndMarker()) {
                                 break
                             }
                             var nextIndent = this.peekIndent()

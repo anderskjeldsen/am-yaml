@@ -427,5 +427,232 @@ namespace Am.Yaml.Tests {
             var item1: YamlObject = arr.getObject(1)
             Assert.assertTrue(item1.getString("say \"hi") == "there")
         }
+
+        // Review M1: '' inside a single-quoted span is an ESCAPED quote,
+        // not the end of the span. With the start-of-token rule the second
+        // ' of '' used to close the span and the third could not reopen
+        // it, so the colon inside the quotes became a mapping indicator
+        // and the item was read as a mapping. It is a string again, as
+        // after the first #843 commit.
+        test singleQuotedEscapedQuoteItemIsAString() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "l:" + nl
+                + "  - 'it''s: x'" + nl
+                + "  - z" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var arr: YamlArray = root.asObject().getArray("l")
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getValue(0).isString())
+            Assert.assertTrue(arr.getString(0) == "it''s: x")
+            Assert.assertTrue(arr.getString(1) == "z")
+            Assert.assertEquals(0, parser.warnings.getSize())
+        }
+
+        // Review M1, the mapping form: `'it''s: x': v` has the key
+        // 'it''s: x' (the raw token text, as after the first #843 commit)
+        // — not a mapping whose key is the fragment 'it''s.
+        test singleQuotedEscapedQuoteKeyIsAWholeKey() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "'it''s: x': v" + nl + "z: 1" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.has("'it''s: x'"))
+            Assert.assertTrue(obj.getString("'it''s: x'") == "v")
+            Assert.assertTrue(obj.getString("z") == "1")
+            Assert.assertEquals(0, parser.warnings.getSize())
+        }
+
+        // Review M1 guard: inside a double-quoted span a backslash escapes
+        // the next character, so \" does not end the span and the colon
+        // after it stays inside the quotes. (This half already worked; it
+        // pins that the M1 change did not disturb it.)
+        test doubleQuotedEscapedQuoteItemIsAString() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "l:" + nl
+                + "  - \"a \\\" b: c\"" + nl
+                + "  - z" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var arr: YamlArray = root.asObject().getArray("l")
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getString(0) == "a \\\" b: c")
+            Assert.assertTrue(arr.getString(1) == "z")
+            Assert.assertEquals(0, parser.warnings.getSize())
+        }
+
+        // Review M3: '...' as the last line is YAML's document-end marker.
+        // v1 accepts it; the parser used to warn about it as a non-mapping
+        // line, which made V2's loader fail the whole package.yml.
+        test documentEndMarkerIsAccepted() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "id: p" + nl
+                + "version: 0.1.0" + nl
+                + "..." + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("id") == "p")
+            Assert.assertTrue(obj.getString("version") == "0.1.0")
+            Assert.assertEquals(0, parser.warnings.getSize())
+        }
+
+        // Review M3: a leading '---' is YAML's document-start marker. v1
+        // accepts it; the parser used to read it as a sequence item ('--')
+        // and lose the whole document after it.
+        test leadingDocumentStartMarkerIsAccepted() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "---" + nl
+                + "id: p" + nl
+                + "version: 0.1.0" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("id") == "p")
+            Assert.assertTrue(obj.getString("version") == "0.1.0")
+            Assert.assertEquals(0, parser.warnings.getSize())
+        }
+
+        // Review M3/M4: content after the document-end marker is a second
+        // document. v1 rejects a multi-document stream; the parser warns
+        // with the line number and text instead of dropping it.
+        test contentAfterDocumentEndMarkerWarns() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "id: p" + nl
+                + "..." + nl
+                + "id: q" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            Assert.assertTrue(root.asObject().getString("id") == "p")
+            Assert.assertEquals(1, parser.warnings.getSize())
+            var w: String = parser.warnings.get(0)
+            Assert.assertTrue(w.indexOf("line 3") >= 0)
+            Assert.assertTrue(w.indexOf("id: q") >= 0)
+        }
+
+        // Review M4: a deeper-indented line ends the top-level mapping and
+        // everything after it used to be dropped in silence — the load
+        // succeeded with no dependencies fetched. Now parse() warns with
+        // the line number and text of the first unread content line.
+        test unreadContentAfterTopLevelMappingWarns() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "id: p" + nl
+                + "version: 0.1.0" + nl
+                + "type: library" + nl
+                + "description: some" + nl
+                + "  text" + nl
+                + "dependencies:" + nl
+                + "  - id: dep-a" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("id") == "p")
+            Assert.assertTrue(!obj.has("dependencies"))
+            Assert.assertEquals(1, parser.warnings.getSize())
+            var w: String = parser.warnings.get(0)
+            Assert.assertTrue(w.indexOf("line 5") >= 0)
+            Assert.assertTrue(w.indexOf("text") >= 0)
+        }
+
+        // Review M4, the same drop with the continuation indented by one
+        // space instead of two.
+        test oneSpaceIndentedContinuationWarns() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "id: p" + nl
+                + " version: 0.1.0" + nl
+                + "type: library" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            Assert.assertTrue(root.asObject().getString("id") == "p")
+            Assert.assertEquals(1, parser.warnings.getSize())
+            Assert.assertTrue(parser.warnings.get(0).indexOf("line 2") >= 0)
+        }
+
+        // Review M4: a top-level multi-line flow sequence loses everything
+        // after its first line — v1 reads the whole collection. Loud
+        // instead of silent (the collection itself is not implemented).
+        test multiLineFlowSequenceWarns() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "id: p" + nl
+                + "availableFeatures: [" + nl
+                + "  a," + nl
+                + "  b" + nl
+                + "]" + nl
+                + "version: 1" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            Assert.assertTrue(root.asObject().getString("id") == "p")
+            Assert.assertEquals(1, parser.warnings.getSize())
+            var w: String = parser.warnings.get(0)
+            Assert.assertTrue(w.indexOf("line 3") >= 0)
+            Assert.assertTrue(w.indexOf("a,") >= 0)
+        }
+
+        // Review M3: the 'did you mean' hint only appears when the text
+        // before the colon is a plausible key — never for a URL and never
+        // for a quoted string.
+        test didYouMeanHintSkipsUrlsAndQuotedStrings() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "a: 1" + nl
+                + "https://example.org/x" + nl
+                + "\"foo:bar\"" + nl
+                + "b: 2" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("a") == "1")
+            Assert.assertTrue(obj.getString("b") == "2")
+            Assert.assertEquals(2, parser.warnings.getSize())
+            var w0: String = parser.warnings.get(0)
+            Assert.assertTrue(w0.indexOf("https://example.org/x") >= 0)
+            Assert.assertTrue(w0.indexOf("did you mean") < 0)
+            var w1: String = parser.warnings.get(1)
+            Assert.assertTrue(w1.indexOf("\"foo:bar\"") >= 0)
+            Assert.assertTrue(w1.indexOf("did you mean") < 0)
+        }
+
+        // Review M4, adjacent silent mis-read: a line indented level with
+        // the '- ' it should nest under was warned about as IGNORED but
+        // then re-read by the enclosing loop at a shallower indent and
+        // silently added as a key of the PARENT mapping. It is now truly
+        // ignored: warned about and consumed.
+        test strayLineIsIgnoredNotReReadAsParentKey() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "dependencies:" + nl
+                + "  - id: a" + nl
+                + "  tag: v1" + nl
+                + "next: y" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(!obj.has("tag"))
+            Assert.assertTrue(obj.getString("next") == "y")
+            var deps: YamlArray = obj.getArray("dependencies")
+            Assert.assertEquals(1, deps.size())
+            Assert.assertEquals(1, parser.warnings.getSize())
+            Assert.assertTrue(parser.warnings.get(0).indexOf("tag: v1") >= 0)
+        }
+
+        // Review 2, found by the env scan: a line holding ONLY whitespace
+        // is blank, not content. It used to stop the blank-line skip, which
+        // ended the enclosing sequence at that line and silently dropped
+        // every item after it — a real package.yml
+        // (am-lang-compiler-code/examples/function-feature-demo) lost its
+        // second buildTarget that way, with no warning at all.
+        test whitespaceOnlyLineIsBlank() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "buildTargets:" + nl
+                + "  - id: a" + nl
+                + "  " + nl
+                + "  - id: b" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var arr: YamlArray = root.asObject().getArray("buildTargets")
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getObject(0).getString("id") == "a")
+            Assert.assertTrue(arr.getObject(1).getString("id") == "b")
+            Assert.assertEquals(0, parser.warnings.getSize())
+        }
     }
 }
