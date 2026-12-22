@@ -298,19 +298,134 @@ namespace Am.Yaml.Tests {
             Assert.assertTrue(root.asString() == "https://example.org/x")
         }
 
-        // #843 in a mapping's continuation lines: a line whose colon has no
-        // following space is not a `key: value` line and must not become a
-        // bogus key (processMappingLine's own colon check).
+        // Review M1: a mapping-context line that is not a mapping entry is
+        // no longer dropped in silence. The parse stays lenient (a and b are
+        // still read) but records a warning with the line number and text;
+        // V2's package loader fails the load on it.
         test mappingContinuationLineWithColonNoSpace() {
             var nl: String = String.fromBytes([10UB], "UTF-8")
             var yamlStr: String = "a: 1" + nl
                 + "https://example.org/x" + nl
                 + "b: 2" + nl
-            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
             var obj: YamlObject = root.asObject()
             Assert.assertTrue(obj.getString("a") == "1")
             Assert.assertTrue(obj.getString("b") == "2")
             Assert.assertTrue(!obj.has("https"))
+            Assert.assertEquals(1, parser.warnings.getSize())
+            var w: String = parser.warnings.get(0)
+            Assert.assertTrue(w.indexOf("line 2") >= 0)
+            Assert.assertTrue(w.indexOf("https://example.org/x") >= 0)
+            Assert.assertTrue(w.indexOf("expected 'key: value'") >= 0)
+        }
+
+        // Review M1, the case that mattered: `tag:v1` inside a dependency
+        // entry. The warning names the line, the text and the fix.
+        test mappingContinuationTagNoSpaceWarnsWithHint() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "dependencies:" + nl
+                + "  - id: dep-a" + nl
+                + "    tag:v1" + nl
+                + "    url: file:///x" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            var deps: YamlArray = root.asObject().getArray("dependencies")
+            var dep: YamlObject = deps.getObject(0)
+            Assert.assertTrue(dep.getString("id") == "dep-a")
+            Assert.assertTrue(!dep.has("tag"))
+            Assert.assertTrue(dep.getString("url") == "file:///x")
+            Assert.assertEquals(1, parser.warnings.getSize())
+            var w: String = parser.warnings.get(0)
+            Assert.assertTrue(w.indexOf("line 3") >= 0)
+            Assert.assertTrue(w.indexOf("tag:v1") >= 0)
+            Assert.assertTrue(w.indexOf("did you mean 'tag: v1'?") >= 0)
+        }
+
+        // Review M1: the warning's line number counts blank and comment
+        // lines too.
+        test warningLineNumberCountsBlankAndCommentLines() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "a: 1" + nl
+                + nl
+                + "# comment" + nl
+                + "foo:bar" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            Assert.assertTrue(root.isObject())
+            Assert.assertEquals(1, parser.warnings.getSize())
+            Assert.assertTrue(parser.warnings.get(0).indexOf("line 4") >= 0)
+        }
+
+        // Review M1 guard: a well-formed document collects no warnings.
+        test wellFormedDocumentHasNoWarnings() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "id: x" + nl
+                + "dependencies:" + nl
+                + "  - id: dep-a" + nl
+                + "    type: git-repo" + nl
+                + "    tag: latest" + nl
+                + "    url: file:///x" + nl
+                + "platforms:" + nl
+                + "  - id: libc" + nl
+                + "    abstract: true" + nl
+            var parser: YamlParser = new YamlParser(new TextParser(yamlStr))
+            var root = parser.parse()
+            Assert.assertTrue(root.isObject())
+            Assert.assertEquals(0, parser.warnings.getSize())
+        }
+
+        // Review M2: a quote opens a quoted span only at the start of the
+        // token. An apostrophe inside a word is an ordinary character, so
+        // the colon after it is the mapping indicator again, as the
+        // pre-#843 parser read it.
+        test mappingKeyWithApostropheIsAMapping() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "it's: x" + nl + "z: 1" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("it's") == "x")
+            Assert.assertTrue(obj.getString("z") == "1")
+        }
+
+        test mappingContinuationKeyWithApostropheIsAMapping() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "k: v" + nl + "name's: x" + nl + "z: 1" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("k") == "v")
+            Assert.assertTrue(obj.getString("name's") == "x")
+            Assert.assertTrue(obj.getString("z") == "1")
+        }
+
+        test sequenceItemApostropheThenColonIsAMapping() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "l:" + nl + "  - don't stop: now" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var arr: YamlArray = root.asObject().getArray("l")
+            Assert.assertEquals(1, arr.size())
+            var item: YamlObject = arr.getObject(0)
+            Assert.assertTrue(item.getString("don't stop") == "now")
+        }
+
+        // Review M2, accepted consequence (per the YAML spec a quote is a
+        // quote only at the start of a token): the quote in `echo "a: b"`
+        // is mid-token, so the colon inside it is the mapping indicator and
+        // the item is a mapping with the odd key `echo "a` — exactly what
+        // the pre-#843 parser read. `- "a: b"` (quote at the token start)
+        // stays a string; sequenceItemQuotedColon pins that.
+        test sequenceItemMidTokenQuoteColonIsAMapping() {
+            var nl: String = String.fromBytes([10UB], "UTF-8")
+            var yamlStr: String = "l:" + nl
+                + "  - echo \"a: b\"" + nl
+                + "  - say \"hi: there" + nl
+            var root = new YamlParser(new TextParser(yamlStr)).parse()
+            var arr: YamlArray = root.asObject().getArray("l")
+            Assert.assertEquals(2, arr.size())
+            var item0: YamlObject = arr.getObject(0)
+            Assert.assertTrue(item0.getString("echo \"a") == "b\"")
+            var item1: YamlObject = arr.getObject(1)
+            Assert.assertTrue(item1.getString("say \"hi") == "there")
         }
     }
 }

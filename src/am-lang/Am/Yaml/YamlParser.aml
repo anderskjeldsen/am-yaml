@@ -3,6 +3,7 @@ namespace Am.Yaml {
     class YamlParser(private var parser: TextParser) {
         import Am.Lang
         import Am.Util.Parsers.Text
+        import Am.Collections
 
         // ASCII codes
         private static var space: UShort = 32US
@@ -16,6 +17,19 @@ namespace Am.Yaml {
         private static var gt: UShort = 62US
         private static var dot: UShort = 46US
 
+        // Every content warning the parse collected, in order. The parser
+        // itself stays lenient (it still returns what it can read); V2's
+        // package loader fails the load when this list is non-empty, so a
+        // malformed package.yml is loud instead of silently mis-read
+        // (review M1: `tag:v1` used to vanish and a build cloned the
+        // default branch into `latest`).
+        var warnings: List<String> = new List<String>()
+
+        // 1-based number of the line the cursor is on. Every newline
+        // consumption goes through skipOneLineEndingChar, so the count
+        // stays exact across blank lines, comments and CRLF pairs.
+        private var currentLine: Int = 1
+
         fun parse(): YamlValue {
             return this.parseValue(0)
         }
@@ -25,15 +39,46 @@ namespace Am.Yaml {
             this.skipLineEnding()
         }
 
+        // Consumes one line-ending character and advances the line counter.
+        // A CRLF pair counts once: the CR is consumed without counting when
+        // an LF follows it.
+        private fun skipOneLineEndingChar() {
+            var c: UShort = this.parser.peekChar()
+            this.parser.skip(1UI)
+            if (c == YamlParser.newLine) {
+                this.currentLine = this.currentLine + 1
+            } else if (c == YamlParser.carriageReturn) {
+                // Nested guards, not a compound condition: the renderer may
+                // evaluate both && operands, and peekChar at the end throws.
+                var lfFollows: Bool = false
+                if (this.parser.hasMore()) {
+                    if (this.parser.peekChar() == YamlParser.newLine) {
+                        lfFollows = true
+                    }
+                }
+                if (!lfFollows) {
+                    this.currentLine = this.currentLine + 1
+                }
+            }
+        }
+
         private fun skipLineEnding() {
             while (this.parser.hasMore()) {
                 var c = this.parser.peekChar()
                 if (c == YamlParser.newLine || c == YamlParser.carriageReturn) {
-                    this.parser.skip(1UI)
+                    this.skipOneLineEndingChar()
                 } else {
                     break
                 }
             }
+        }
+
+        // One channel for every content warning: recorded in `warnings`
+        // (V2's package loader fails the load on a non-empty list) and
+        // printed for direct parser users.
+        private fun warn(message: String) {
+            this.warnings.add(message)
+            ("Warning: " + message).println()
         }
 
         private fun skipEmptyAndCommentLines() {
@@ -41,7 +86,7 @@ namespace Am.Yaml {
             while (go && this.parser.hasMore()) {
                 var c = this.parser.peekChar()
                 if (c == YamlParser.newLine || c == YamlParser.carriageReturn) {
-                    this.parser.skip(1UI)
+                    this.skipOneLineEndingChar()
                 } else if (c == YamlParser.hash) {
                     this.skipLine()
                 } else if (c == YamlParser.space || c == YamlParser.tab) {
@@ -111,7 +156,15 @@ namespace Am.Yaml {
         }
 
         // YAML 1.2: a colon is the mapping indicator only when followed by a
-        // space, a tab or the end of the line, and never inside quotes.
+        // space, a tab or the end of the line, and never inside a quoted
+        // span. A quote opens a span only at the START of the token — every
+        // caller passes the trimmed line or the sequence-item text after
+        // '- ', so index 0 is the token start. A quote in the middle of a
+        // word (it's, don't, say "hi) is an ordinary character and must not
+        // hide a later mapping colon (review M2): `it's: x`,
+        // `- don't stop: now` are mappings again, as the pre-#843 parser
+        // read them. Accepted consequence, per the spec: `- echo "a: b"`
+        // is a mapping (key `echo "a`), because that quote is mid-token.
         // Returns the index of that colon in `s`, or -1 when the line has no
         // mapping colon -- a plain scalar such as `- /a:/b:ro`,
         // `- https://x` or `- C:\x` (#843). One helper for every place that
@@ -137,9 +190,9 @@ namespace Am.Yaml {
                     if (ch == 39US) {
                         inSingle = false
                     }
-                } else if (ch == 34US) {
+                } else if (i == 0 && ch == 34US) {
                     inDouble = true
-                } else if (ch == 39US) {
+                } else if (i == 0 && ch == 39US) {
                     inSingle = true
                 } else if (ch == YamlParser.colon) {
                     if (i + 1 >= len) {
@@ -200,6 +253,7 @@ namespace Am.Yaml {
             // Otherwise try to parse as a mapping (key: value lines)
             // We try to read a line and detect if it contains ':'
             var firstColumn = this.peekIndent()
+            var firstLineNo: Int = this.currentLine
             var line = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
             this.skipLineEnding()
             var trimmed = line.trim()
@@ -209,7 +263,7 @@ namespace Am.Yaml {
                 // Has a colon with something after it — it's a key: value line
                 // Build a mapping by re-processing this line and subsequent lines
                 var obj = new YamlObject()
-                this.processMappingLine(trimmed, indent, firstColumn, obj)
+                this.processMappingLine(trimmed, indent, firstColumn, obj, firstLineNo)
 
                 // Continue reading lines at the same indent level
                 while (this.parser.hasMore()) {
@@ -227,6 +281,7 @@ namespace Am.Yaml {
                         break
                     }
 
+                    var nextLineNo: Int = this.currentLine
                     var nextLine = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
                     this.skipLineEnding()
                     var nextTrimmed = nextLine.trim()
@@ -234,7 +289,7 @@ namespace Am.Yaml {
                     if (nextTrimmed.getLength() == 0 || nextTrimmed.startsWith("#")) {
                         // skip
                     } else {
-                        this.processMappingLine(nextTrimmed, indent, currentIndent, obj)
+                        this.processMappingLine(nextTrimmed, indent, currentIndent, obj, nextLineNo)
                     }
                 }
                 return YamlValue.fromObject(obj)
@@ -267,6 +322,7 @@ namespace Am.Yaml {
                         break
                     }
 
+                    var nextLineNo: Int = this.currentLine
                     var nextLine = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
                     this.skipLineEnding()
                     var nextTrimmed = nextLine.trim()
@@ -274,7 +330,7 @@ namespace Am.Yaml {
                     if (nextTrimmed.getLength() == 0 || nextTrimmed.startsWith("#")) {
                         // skip
                     } else {
-                        this.processMappingLine(nextTrimmed, indent, currentIndent, obj)
+                        this.processMappingLine(nextTrimmed, indent, currentIndent, obj, nextLineNo)
                     }
                 }
                 return YamlValue.fromObject(obj)
@@ -317,11 +373,27 @@ namespace Am.Yaml {
             return this.peekNonSpaceChar() == YamlParser.dash
         }
 
-        // `keyColumn` is the real column the key starts at.
-        private fun processMappingLine(line: String, indent: Int, keyColumn: Int, obj: YamlObject) {
+        // `keyColumn` is the real column the key starts at. `lineNo` is the
+        // 1-based number of the line in the document, for warnings.
+        private fun processMappingLine(line: String, indent: Int, keyColumn: Int, obj: YamlObject, lineNo: Int) {
             var colonPos = this.findMappingColon(line)
             if (colonPos < 0) {
-                // No mapping colon - skip non-mapping line
+                // Review M1: in a mapping context a content line that is not
+                // a mapping entry used to be dropped in silence — `tag:v1`
+                // in a dependency entry vanished, so a build cloned the
+                // default branch into `latest`. Loud instead: record a
+                // warning with the line number and the text; V2's package
+                // loader fails the load on it. The parse itself stays
+                // lenient and skips the line, as before.
+                var msg: String = "line " + lineNo.toString() + ": expected 'key: value' but found '" + line + "'"
+                var colonIdx: Int = line.indexOf(":")
+                if (colonIdx >= 0 && colonIdx + 1 < line.getLength()) {
+                    // The line has a colon without a following space:
+                    // suggest the fix (`tag:v1` -> `tag: v1`).
+                    msg = msg + "; did you mean '" + line.substring(0UI, (colonIdx + 1).toUInt()) + " "
+                        + line.substring((colonIdx + 1).toUInt(), (line.getLength() - colonIdx - 1).toUInt()) + "'?"
+                }
+                this.warn(msg)
                 return
             }
 
@@ -401,11 +473,11 @@ namespace Am.Yaml {
                     }
                     var strayTrim: String = strayLine.trim()
                     if (warnStray && strayTrim.getLength() > 0 && strayTrim.indexOf(":") >= 0) {
-                        ("Warning: YAML line is indented level with the '- ' it"
-                            + " should nest under, so it is being IGNORED: '"
+                        this.warn("line " + this.currentLine.toString() + ": a line indented level with the '- ' it"
+                            + " should nest under is being IGNORED: '"
                             + strayTrim + "'. Indent it deeper than the dash"
                             + " (a single tab counts as 2, the same as 2 spaces"
-                            + " -- use 4 spaces or 2-spaces-plus-a-tab).").println()
+                            + " -- use 4 spaces or 2-spaces-plus-a-tab).")
                     }
                     if (warnStray) {
                         // As before compact sequences: the stray line's
@@ -428,6 +500,7 @@ namespace Am.Yaml {
                 }
 
                 // Read the rest of the line
+                var itemLineNo: Int = this.currentLine
                 var line = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
                 this.skipLineEnding()
                 var trimmed = line.trim()
@@ -451,7 +524,7 @@ namespace Am.Yaml {
                     if (colonPos >= 0) {
                         // Inline mapping within sequence item
                         var itemObj = new YamlObject()
-                        this.processMappingLine(trimmed, indent + 2, itemKeyColumn, itemObj)
+                        this.processMappingLine(trimmed, indent + 2, itemKeyColumn, itemObj, itemLineNo)
 
                         // Read additional lines of this mapping item
                         while (this.parser.hasMore()) {
@@ -463,11 +536,12 @@ namespace Am.Yaml {
                             if (nextIndent <= indent) {
                                 break
                             }
+                            var nextLineNo: Int = this.currentLine
                             var nextLine = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
                             this.skipLineEnding()
                             var nextTrimmed = nextLine.trim()
                             if (nextTrimmed.getLength() > 0 && !nextTrimmed.startsWith("#")) {
-                                this.processMappingLine(nextTrimmed, indent + 2, nextIndent, itemObj)
+                                this.processMappingLine(nextTrimmed, indent + 2, nextIndent, itemObj, nextLineNo)
                             }
                         }
                         arr.addValue(YamlValue.fromObject(itemObj))
