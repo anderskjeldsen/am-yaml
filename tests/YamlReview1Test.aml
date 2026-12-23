@@ -1,0 +1,166 @@
+namespace Am.Yaml.Tests {
+
+    // Review 1 of #1548/#1538/#1539 (wt-s48): the am-yaml leftovers the
+    // reviewer found still silent and wrong. Each test names the probe it
+    // pins; the v1 reference values were verified against SnakeYAML 2.2
+    // (what v1's PackageLoader uses) with scratch/YDump.java.
+    class YamlReview1Test {
+        import Am.Lang
+        import Am.Yaml
+        import Am.Tests
+        import Am.Util.Parsers.Text
+
+        private fun parse(yaml: String): YamlParser {
+            return new YamlParser(new TextParser(yaml))
+        }
+
+        private fun nl(): String {
+            var newlineBytes: UByte[] = [10UB]
+            return String.fromBytes(newlineBytes, "UTF-8")
+        }
+
+        // q16: comment stripping was quote-aware on mapping lines but not on
+        // the first key of a sequence item — '- id: "g # h"' gave the value
+        // '"g'. Fixed through the one helper (stripCommentMode): a quote
+        // right after a mapping colon opens a quoted span. v1 reads
+        // [{id: g # h}].
+        test sequenceItemMappingValueKeepsHashInsideQuotes() {
+            var p: YamlParser = this.parse("- id: \"g # h\"" + this.nl())
+            var root = p.parse()
+            var arr: YamlArray = root.asArray()
+            Assert.assertEquals(1, arr.size())
+            var item: YamlObject = arr.getObject(0)
+            Assert.assertTrue(item.getString("id") == "g # h")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // e17: 'k: [a: b]' is a mapping inside a flow sequence; old am-yaml
+        // kept the item as the plain string "a: b" in silence. v1 reads
+        // [{a: b}].
+        test flowSequenceMappingItemReadsAsAMapping() {
+            var p: YamlParser = this.parse("k: [a: b]" + this.nl())
+            var root = p.parse()
+            var arr: YamlArray = root.asObject().getValue("k").asArray()
+            Assert.assertEquals(1, arr.size())
+            var item: YamlObject = arr.getObject(0)
+            Assert.assertTrue(item.getString("a") == "b")
+            Assert.assertEquals(0, p.warnings.getSize())
+            // A nested flow collection as the mapping's value (v1:
+            // [a: [x, y]] -> [{a: [x, y]}]).
+            var p2: YamlParser = this.parse("k: [a: [x, y]]" + this.nl())
+            var arr2: YamlArray = p2.parse().asObject().getValue("k").asArray()
+            var item2: YamlObject = arr2.getObject(0)
+            var inner: YamlArray = item2.getValue("a").asArray()
+            Assert.assertEquals(2, inner.size())
+            Assert.assertEquals(0, p2.warnings.getSize())
+        }
+
+        // e19: an empty item where a comma demands one ('[a,,b]', '[,a]')
+        // was dropped in silence; v1 REJECTS the file, so it warns now. A
+        // trailing comma ('[a,]') stays legal — v1 reads [a].
+        test flowSequenceEmptyItemWarns() {
+            var p: YamlParser = this.parse("k: [a,,b]" + this.nl())
+            p.parse()
+            Assert.assertEquals(1, p.warnings.getSize())
+            var p2: YamlParser = this.parse("k: [,a]" + this.nl())
+            p2.parse()
+            Assert.assertEquals(1, p2.warnings.getSize())
+            var p3: YamlParser = this.parse("k: [a,]" + this.nl())
+            var arr: YamlArray = p3.parse().asObject().getValue("k").asArray()
+            Assert.assertEquals(1, arr.size())
+            Assert.assertEquals(0, p3.warnings.getSize())
+        }
+
+        // q27: '- #x' followed by '- y' gave [[], y] — parseValue read the
+        // NEXT item's line as an empty nested sequence. v1 reads [null, y].
+        test commentOnlySequenceItemIsNull() {
+            var p: YamlParser = this.parse("- #x" + this.nl() + "- y" + this.nl())
+            var root = p.parse()
+            var arr: YamlArray = root.asArray()
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getValue(0).isNull())
+            Assert.assertTrue(arr.getValue(1).asString() == "y")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // e09/e18: a flow mapping '{a: b}' read as the plain string "{a: b}"
+        // — as a mapping value in silence, as a flow item with a warning.
+        // v1 reads a real mapping in both places.
+        test flowMappingReadsAsAMapping() {
+            var p: YamlParser = this.parse("k: {a: b}" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject().getValue("k").asObject()
+            Assert.assertTrue(obj.getString("a") == "b")
+            Assert.assertEquals(0, p.warnings.getSize())
+            var p2: YamlParser = this.parse("k: [{a: b}, c]" + this.nl())
+            var arr: YamlArray = p2.parse().asObject().getValue("k").asArray()
+            Assert.assertEquals(2, arr.size())
+            Assert.assertTrue(arr.getObject(0).getString("a") == "b")
+            Assert.assertTrue(arr.getValue(1).asString() == "c")
+            Assert.assertEquals(0, p2.warnings.getSize())
+        }
+
+        // m07: 'k:' followed by an indented '---' took the dash as a
+        // sequence start and read k: ['--']. An indented marker is not a
+        // marker and not a sequence item — v1 reads the plain scalar "---".
+        test indentedDocumentMarkerIsAPlainScalar() {
+            var p: YamlParser = this.parse("k:" + this.nl() + "  ---" + this.nl() + "z: 1" + this.nl())
+            var root = p.parse()
+            var obj: YamlObject = root.asObject()
+            Assert.assertTrue(obj.getString("k") == "---")
+            Assert.assertTrue(obj.getString("z") == "1")
+            Assert.assertEquals(0, p.warnings.getSize())
+        }
+
+        // Review 1 escapes: \/ \0 \xNN \uNNNN implemented as YAML 1.2
+        // defines them (\/ is in the spec; SnakeYAML 2.2 rejects it, the
+        // review asked for the spec).
+        test doubleQuotedEscapesFollowYaml() {
+            var p: YamlParser = this.parse("k: \"a\\/b\\x41\\u00e9\"" + this.nl())
+            var root = p.parse()
+            var expected: String = "a/bA" + String.fromBytes([195UB, 169UB], "UTF-8")
+            Assert.assertTrue(root.asObject().getString("k") == expected)
+            Assert.assertEquals(0, p.warnings.getSize())
+            // \0 is a NUL character.
+            var p2: YamlParser = this.parse("k: \"a\\0b\"" + this.nl())
+            var s: String = p2.parse().asObject().getString("k")
+            Assert.assertEquals(3, s.getLength())
+            Assert.assertTrue(s.characterAt(1UI) == 0US)
+            Assert.assertEquals(0, p2.warnings.getSize())
+        }
+
+        // An escape outside the YAML set is a warning naming it, not a
+        // silently kept half-literal — v1 rejects the file. The raw
+        // characters are kept so the value stays visible.
+        test unknownEscapeWarnsAndIsKept() {
+            var p: YamlParser = this.parse("k: \"a\\qb\"" + this.nl())
+            var root = p.parse()
+            Assert.assertEquals(1, p.warnings.getSize())
+            Assert.assertTrue(p.warnings.get(0).indexOf("\\q") >= 0)
+            Assert.assertTrue(root.asObject().getString("k") == "a\\qb")
+        }
+
+        // "C:\Users\new" must not quietly keep '\U' while '\n' becomes a
+        // newline: it warns for '\U' (v1 rejects the file).
+        test windowsStylePathWarnsForBackslashU() {
+            var p: YamlParser = this.parse("k: \"C:\\Users\\x\"" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() >= 1)
+            Assert.assertTrue(p.warnings.get(0).indexOf("\\U") >= 0)
+        }
+
+        // A hex escape whose value is not a legal YAML character — above
+        // U+10FFFF (\U00110000) or a UTF-16 surrogate (\uD800) — is malformed:
+        // a warning naming it, raw characters kept, never silently encoded.
+        test outOfRangeHexEscapeWarns() {
+            var p: YamlParser = this.parse("k: \"a\\U00110000b\"" + this.nl())
+            var root = p.parse()
+            Assert.assertEquals(1, p.warnings.getSize())
+            Assert.assertTrue(root.asObject().getString("k") == "a\\U00110000b")
+            var p2: YamlParser = this.parse("k: \"a\\uD800b\"" + this.nl())
+            var root2 = p2.parse()
+            Assert.assertEquals(1, p2.warnings.getSize())
+            Assert.assertTrue(root2.asObject().getString("k") == "a\\uD800b")
+        }
+    }
+}
