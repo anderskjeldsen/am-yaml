@@ -1,0 +1,182 @@
+namespace Am.Yaml.Tests {
+
+    // Review 2 of #1548/#1538/#1539 (wt-s48): the am-yaml findings of the
+    // second review. Each test names the reviewer's probe it pins (p01..p60
+    // in scratch/review2/yc/p, q01..q14 in scratch/review2/yc/q); the v1
+    // reference values were verified against PyYAML/SnakeYAML with
+    // scratch/review2/yc/cmp2.py.
+    class YamlReview2Test {
+        import Am.Lang
+        import Am.Yaml
+        import Am.Tests
+        import Am.Util.Parsers.Text
+
+        private fun parse(yaml: String): YamlParser {
+            return new YamlParser(new TextParser(yaml))
+        }
+
+        private fun nl(): String {
+            var newlineBytes: UByte[] = [10UB]
+            return String.fromBytes(newlineBytes, "UTF-8")
+        }
+
+        private fun tab(): String {
+            var tabBytes: UByte[] = [9UB]
+            return String.fromBytes(tabBytes, "UTF-8")
+        }
+
+        // q01/q04: a flow sequence on the FIRST key of a sequence item —
+        // '- k: [ "a # b", c ] # d' and '- k: ["a # b"]' — warned 'unclosed
+        // flow sequence' and failed the load, while the same value on a
+        // later key (q03) worked. Fixed through the shared comment-strip
+        // helper (stripCommentMode tracks flow context opened mid-line).
+        test flowSequenceOnFirstKeyOfSequenceItemKeepsHashInsideQuotes() {
+            var p: YamlParser = this.parse("- k: [ \"a # b\", c ] # d" + this.nl())
+            var root = p.parse()
+            var arr: YamlArray = root.asArray()
+            var item: YamlObject = arr.getObject(0)
+            var k: YamlArray = item.getValue("k").asArray()
+            Assert.assertEquals(2, k.size())
+            Assert.assertTrue(k.getString(0) == "a # b")
+            Assert.assertTrue(k.getString(1) == "c")
+            Assert.assertEquals(0, p.warnings.getSize())
+            // q04: the same with no spaces inside the brackets.
+            var p2: YamlParser = this.parse("- k: [\"a # b\"]" + this.nl())
+            var arr2: YamlArray = p2.parse().asArray()
+            var k2: YamlArray = arr2.getObject(0).getValue("k").asArray()
+            Assert.assertEquals(1, k2.size())
+            Assert.assertTrue(k2.getString(0) == "a # b")
+            Assert.assertEquals(0, p2.warnings.getSize())
+            // q03: the same value on a LATER key of the item (worked before).
+            var p3: YamlParser = this.parse("- n: 1" + this.nl() + "  k: [ \"a # b\", c ] # d" + this.nl())
+            var arr3: YamlArray = p3.parse().asArray()
+            var k3: YamlArray = arr3.getObject(0).getValue("k").asArray()
+            Assert.assertEquals(2, k3.size())
+            Assert.assertTrue(k3.getString(0) == "a # b")
+            Assert.assertEquals(0, p3.warnings.getSize())
+        }
+
+        // p45/q14: backslash-space and backslash-tab are valid escapes v1
+        // reads; they warned as unknown and so failed the load.
+        test backslashSpaceAndBackslashTabEscapes() {
+            var p: YamlParser = this.parse("k: \"a\\ b\"" + this.nl())
+            var v: String = p.parse().asObject().getString("k")
+            Assert.assertTrue(v == "a b")
+            Assert.assertEquals(0, p.warnings.getSize())
+            var p2: YamlParser = this.parse("k: \"a\\" + this.tab() + "b\"" + this.nl())
+            var v2: String = p2.parse().asObject().getString("k")
+            Assert.assertEquals(3, v2.getLength())
+            Assert.assertTrue(v2.characterAt(1UI) == 9US)
+            Assert.assertEquals(0, p2.warnings.getSize())
+        }
+
+        // p41: a surrogate pair "\ud83d\ude00" decodes to ONE code point
+        // (v1/PyYAML read it as one character); a lone surrogate stays a
+        // malformed-escape warning.
+        test surrogatePairDecodesToOneCodePoint() {
+            var p: YamlParser = this.parse("k: \"\\ud83d\\ude00\"" + this.nl())
+            var v: String = p.parse().asObject().getString("k")
+            // One code point above U+FFFF is held as a UTF-16 surrogate pair.
+            Assert.assertEquals(2, v.getLength())
+            Assert.assertTrue(v.characterAt(0UI) == 55357US)
+            Assert.assertTrue(v.characterAt(1UI) == 56832US)
+            Assert.assertEquals(0, p.warnings.getSize())
+            // A lone high surrogate is still malformed.
+            var p2: YamlParser = this.parse("k: \"\\ud83d\"" + this.nl())
+            p2.parse()
+            Assert.assertTrue(p2.warnings.getSize() >= 1)
+            // A lone low surrogate is still malformed.
+            var p3: YamlParser = this.parse("k: \"\\ude00\"" + this.nl())
+            p3.parse()
+            Assert.assertTrue(p3.warnings.getSize() >= 1)
+        }
+
+        // p52: \0 / \x00 / \u0000 — a NUL inside an AmLang String is trouble,
+        // so each warns instead of producing the character.
+        test nulEscapeWarnsInsteadOfProducing() {
+            var p: YamlParser = this.parse("k: \"\\u0000\\x00\\0\"" + this.nl())
+            var v: String = p.parse().asObject().getString("k")
+            Assert.assertEquals(3, p.warnings.getSize())
+            Assert.assertEquals(0, v.getLength())
+            var p2: YamlParser = this.parse("k: \"a\\0b\"" + this.nl())
+            var v2: String = p2.parse().asObject().getString("k")
+            Assert.assertEquals(1, p2.warnings.getSize())
+            Assert.assertTrue(v2 == "ab")
+        }
+
+        // p32/p59: a flow mapping as a sequence item or at the top level was
+        // mis-read as the key '{a' in silence — now a warning with the line
+        // number (v1 reads a real mapping).
+        test flowMappingAsSequenceItemOrTopLevelIsLoud() {
+            var p: YamlParser = this.parse("- {a: b}" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() >= 1)
+            Assert.assertTrue(p.warnings.get(0).indexOf("line 1") >= 0)
+            var p2: YamlParser = this.parse("{a: b}" + this.nl())
+            p2.parse()
+            Assert.assertTrue(p2.warnings.getSize() >= 1)
+            Assert.assertTrue(p2.warnings.get(0).indexOf("line 1") >= 0)
+        }
+
+        // p57: '- [x: 1]' (a flow sequence holding a mapping entry, as a
+        // sequence item) was mis-read as the key '[x' in silence — loud now.
+        test flowSequenceWithMappingEntryAsSequenceItemIsLoud() {
+            var p: YamlParser = this.parse("list:" + this.nl() + "  - [x: 1]" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() >= 1)
+            Assert.assertTrue(p.warnings.get(0).indexOf("line 2") >= 0)
+        }
+
+        // q13: '- - a' (a nested block sequence) was kept as the string
+        // '- a' in silence — loud now (v1 reads a nested list).
+        test nestedBlockSequenceIsLoud() {
+            var p: YamlParser = this.parse("- - a" + this.nl() + "  - b" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() >= 1)
+            Assert.assertTrue(p.warnings.get(0).indexOf("line 1") >= 0)
+        }
+
+        // p47: 'k: "end\"' (an unterminated double-quoted scalar) was kept
+        // raw in silence — loud now (v1 rejects the file).
+        test unterminatedDoubleQuotedScalarIsLoud() {
+            var p: YamlParser = this.parse("k: \"end\\\"" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() >= 1)
+            Assert.assertTrue(p.warnings.get(0).indexOf("line 1") >= 0)
+            Assert.assertTrue(p.warnings.get(0).indexOf("unterminated") >= 0)
+        }
+
+        // p30: 'k: {{x}}' was mis-read as the key '{x}' with a null value in
+        // silence — loud now (v1 rejects the file).
+        test nestedFlowCollectionAsMappingItemIsLoud() {
+            var p: YamlParser = this.parse("k: {{x}}" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() >= 1)
+            Assert.assertTrue(p.warnings.get(0).indexOf("line 1") >= 0)
+        }
+
+        // Regression guards: the constructs that already worked still work
+        // with no warning — a flow mapping as a mapping value (p23), a
+        // mapping entry inside a flow sequence (p12), a quoted hash on a
+        // top-level key (q05), and a mid-word quote in a plain scalar, where
+        // the comment still cuts as v1 cuts it (p08).
+        test previouslyWorkingConstructsStillWork() {
+            var p: YamlParser = this.parse("k: {a: b}" + this.nl())
+            var obj: YamlObject = p.parse().asObject().getValue("k").asObject()
+            Assert.assertTrue(obj.getString("a") == "b")
+            Assert.assertEquals(0, p.warnings.getSize())
+            var p2: YamlParser = this.parse("k: [a: b]" + this.nl())
+            var arr: YamlArray = p2.parse().asObject().getValue("k").asArray()
+            Assert.assertTrue(arr.getObject(0).getString("a") == "b")
+            Assert.assertEquals(0, p2.warnings.getSize())
+            var p3: YamlParser = this.parse("k: [\"a # b\"] # d" + this.nl())
+            var arr3: YamlArray = p3.parse().asObject().getValue("k").asArray()
+            Assert.assertTrue(arr3.getString(0) == "a # b")
+            Assert.assertEquals(0, p3.warnings.getSize())
+            var p4: YamlParser = this.parse("cmd: gcc -DX=\"a # b\" -O2 # c" + this.nl())
+            var v4: String = p4.parse().asObject().getString("cmd")
+            Assert.assertTrue(v4 == "gcc -DX=\"a")
+            Assert.assertEquals(0, p4.warnings.getSize())
+        }
+    }
+}

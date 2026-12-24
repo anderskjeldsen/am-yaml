@@ -462,6 +462,14 @@ namespace Am.Yaml {
             var len: Int = text.getLength()
             var inSingle: Bool = false
             var inDouble: Bool = false
+            // Review 2: > 0 inside an unquoted flow collection ('[' or '{'
+            // at a token start), even when the text itself does not start
+            // with a bracket — '- k: [ "a # b" ]' on the FIRST key of a
+            // sequence item used to cut at the '#' inside the quotes (the
+            // pre-strip of the item line saw the quote mid-line), giving an
+            // "unclosed flow sequence" warning and a failed load, while the
+            // same value on a later key worked. v1 reads the flow sequence.
+            var flowDepth: Int = 0
             var i: Int = 0
             while (i < len) {
                 var ch: UShort = text.characterAt(i.toUInt())
@@ -486,7 +494,7 @@ namespace Am.Yaml {
                 } else if (ch == 34US || ch == 39US) {
                     var opens: Bool = false
                     if (i == 0) { opens = true }
-                    if (flow) {
+                    if (flow || flowDepth > 0) {
                         if (this.flowTokenStart(text, i)) { opens = true }
                     }
                     if (!opens) {
@@ -517,6 +525,12 @@ namespace Am.Yaml {
                             inSingle = true
                         }
                     }
+                } else if (ch == 91US || ch == 123US) {
+                    // Review 2: a '[' or '{' at a token start opens flow
+                    // context for the comment strip (see flowDepth above).
+                    if (this.flowOpenStart(text, i)) { flowDepth = flowDepth + 1 }
+                } else if (ch == 93US || ch == 125US) {
+                    if (flowDepth > 0) { flowDepth = flowDepth - 1 }
                 } else if (ch == YamlParser.hash) {
                     if (i == 0) { return "" }
                     var prev: UShort = text.characterAt((i - 1).toUInt())
@@ -562,12 +576,13 @@ namespace Am.Yaml {
             return -1
         }
 
-        // Reads `digits` hex characters at `start` from `inner` into a code
-        // point, or -1 when they are not all hex digits (too few left, or a
-        // non-hex character), or when the value is not a legal YAML escape
-        // target: above U+10FFFF, or a UTF-16 surrogate (U+D800..U+DFFF),
-        // which YAML 1.2 forbids in \x/\u/\U escapes.
-        private fun readHexCodePoint(inner: String, start: Int, digits: Int): Int {
+        // Reads `digits` hex characters at `start` from `inner` into a value,
+        // or -1 when they are not all hex digits (too few left, or a
+        // non-hex character) or the multiply would overflow. NO range check
+        // here — the callers apply their own (review 2: a \u high surrogate
+        // must be readable so a following \u low surrogate can be paired
+        // with it into one code point).
+        private fun readHexValue(inner: String, start: Int, digits: Int): Int {
             var value: Int = 0
             var i: Int = 0
             while (i < digits) {
@@ -581,6 +596,16 @@ namespace Am.Yaml {
                 value = value * 16 + d
                 i = i + 1
             }
+            return value
+        }
+
+        // readHexValue plus the range check every single escape target needs:
+        // above U+10FFFF, or a UTF-16 surrogate (U+D800..U+DFFF), which is not
+        // a legal single escape value (review 2: surrogates are only legal as
+        // a PAIR, handled by the \u branch of unescapeDoubleQuoted).
+        private fun readHexCodePoint(inner: String, start: Int, digits: Int): Int {
+            var value: Int = this.readHexValue(inner, start, digits)
+            if (value < 0) { return -1 }
             if (value > 0x10ffff) { return -1 }
             if (value >= 0xd800 && value <= 0xdfff) { return -1 }
             return value
@@ -628,8 +653,20 @@ namespace Am.Yaml {
                         // \/ — YAML 1.2 defines it (SnakeYAML 2.2 rejects it;
                         // follow the spec, as the review asked).
                         out.addChar(47US)
+                    } else if (next == 32US) {
+                        // Review 2: '\ ' — an escaped space — warned as an
+                        // unknown escape and so failed the load, while v1
+                        // reads it as a space.
+                        out.addChar(32US)
+                    } else if (next == 9US) {
+                        // Review 2: a backslash followed by a literal TAB —
+                        // same: v1 reads it as a tab.
+                        out.addChar(9US)
                     } else if (next == 48US) {
-                        out.addChar(0US)
+                        // Review 2 (LOW): '\0' — a NUL cannot be held in an
+                        // AmLang String; warn instead of producing it.
+                        this.warn("line " + lineNo.toString() + ": a NUL character (via '\\0') cannot be held in an AmLang string — dropped; v1 reads it")
+                        consumed = 2
                     } else if (next == 97US) {
                         out.addChar(7US)
                     } else if (next == 98US) {
@@ -663,12 +700,49 @@ namespace Am.Yaml {
                         var digits: Int = 2
                         if (next == 117US) { digits = 4 }
                         if (next == 85US) { digits = 8 }
-                        var cp: Int = this.readHexCodePoint(inner, i + 2, digits)
+                        var cp: Int = -1
+                        var pairExtra: Int = 0
+                        if (next == 117US) {
+                            // Review 2: a \u high surrogate followed
+                            // immediately by a \u low surrogate decodes to
+                            // ONE code point (v1/PyYAML read
+                            // "\ud83d\ude00" as one character); a lone
+                            // surrogate stays malformed.
+                            var hi: Int = this.readHexValue(inner, i + 2, 4)
+                            if (hi >= 0xd800 && hi <= 0xdbff) {
+                                var lo: Int = -1
+                                if (i + 12 <= inner.getLength()) {
+                                    if (inner.characterAt((i + 6).toUInt()) == 92US) {
+                                        if (inner.characterAt((i + 7).toUInt()) == 117US) {
+                                            lo = this.readHexValue(inner, i + 8, 4)
+                                        }
+                                    }
+                                }
+                                if (lo >= 0xdc00 && lo <= 0xdfff) {
+                                    cp = 0x10000 + (hi - 0xd800) * 1024 + (lo - 0xdc00)
+                                    pairExtra = 6
+                                }
+                            }
+                            if (cp < 0) {
+                                cp = this.readHexCodePoint(inner, i + 2, 4)
+                            }
+                        } else {
+                            cp = this.readHexCodePoint(inner, i + 2, digits)
+                        }
                         if (cp < 0) {
                             handled = false
                         } else {
-                            this.addCodePoint(out, cp)
-                            consumed = 2 + digits
+                            if (cp == 0) {
+                                // Review 2 (LOW): a NUL inside an AmLang
+                                // String is trouble — warn instead of
+                                // producing it.
+                                this.warn("line " + lineNo.toString() + ": a NUL character (via '"
+                                    + inner.substring(i.toUInt(), (2 + digits).toUInt())
+                                    + "') cannot be held in an AmLang string — dropped; v1 reads it")
+                            } else {
+                                this.addCodePoint(out, cp)
+                            }
+                            consumed = 2 + digits + pairExtra
                         }
                     } else {
                         handled = false
@@ -687,6 +761,26 @@ namespace Am.Yaml {
                 }
             }
             return out.toString()
+        }
+
+        // The index of the closing '"' of a double-quoted scalar that starts
+        // at index 0, or -1 when there is none (backslash-aware: an escaped
+        // quote does not close the span). Review 2 (loud unterminated
+        // quotes).
+        private fun doubleQuoteCloseIndex(raw: String): Int {
+            var i: Int = 1
+            var len: Int = raw.getLength()
+            while (i < len) {
+                var ch: UShort = raw.characterAt(i.toUInt())
+                if (ch == 92US) {
+                    i = i + 2
+                } else if (ch == 34US) {
+                    return i
+                } else {
+                    i = i + 1
+                }
+            }
+            return -1
         }
 
         // A mapping key, unquoted and unescaped as v1 reads it (#1548): old
@@ -709,16 +803,40 @@ namespace Am.Yaml {
         }
 
         // True when a quote at `i` opens a quoted span in FLOW context: at
-        // the start of the text or right after '[', ',', a space or a tab.
-        // An apostrophe in a plain word ("[it's]") stays literal.
+        // the start of the text or right after '[', '{', ',', a space or a
+        // tab. An apostrophe in a plain word ("[it's]") stays literal.
+        // Review 2: '{' counts too — a quoted key right after the opening
+        // brace of a flow mapping ('{"a # b": 1}').
         private fun flowTokenStart(text: String, i: Int): Bool {
             if (i == 0) { return true }
             var prev: UShort = text.characterAt((i - 1).toUInt())
             if (prev == 91US) { return true }
+            if (prev == 123US) { return true }
             if (prev == 44US) { return true }
             if (prev == 32US) { return true }
             if (prev == 9US) { return true }
             return false
+        }
+
+        // True when a '[' or '{' at `i` opens a flow collection: at the
+        // start of the text or at a token start — right after a ':', ',',
+        // '[' or '{', possibly across spaces/tabs (review 2: the comment
+        // strip must treat quotes inside a flow collection as quoted spans
+        // even when the line itself does not start with the bracket —
+        // '- k: [ "a # b" ]' on the first key of a sequence item). A bracket
+        // mid-word ('a[1]') does not count.
+        private fun flowOpenStart(text: String, i: Int): Bool {
+            var j: Int = i - 1
+            while (j >= 0) {
+                var pch: UShort = text.characterAt(j.toUInt())
+                if (pch == YamlParser.space || pch == YamlParser.tab) {
+                    j = j - 1
+                } else {
+                    if (pch == YamlParser.colon || pch == 44US || pch == 91US || pch == 123US) { return true }
+                    return false
+                }
+            }
+            return true
         }
 
         // The index of the ']' matching the '[' at `openIdx`, or -1 when the
@@ -1003,6 +1121,14 @@ namespace Am.Yaml {
                 }
             }
             each (itemText in this.splitFlowItems(inner, lineNo)) {
+                // Review 2 (loud): an item that is itself a flow collection
+                // where a mapping entry was meant ('k: {{x}}' -> the item
+                // '{x}', read as the key '{x}' with a null value) — warn with
+                // the line number (v1 rejects the file).
+                if (itemText.startsWith("{") || itemText.startsWith("[")) {
+                    this.warn("line " + lineNo.toString() + ": a flow collection item that is itself a flow collection ('"
+                        + itemText + "') where a mapping entry was meant is not read correctly — v1 rejects this file")
+                }
                 var colonPos: Int = this.findMappingColon(itemText)
                 if (colonPos < 0) {
                     // '{a}' — YAML reads a key with a null value.
@@ -1027,6 +1153,17 @@ namespace Am.Yaml {
             if (len > 0) {
                 if (raw.characterAt(0UI) == 123US) {
                     return this.parseFlowMapping(raw, lineNo)
+                }
+            }
+            // Review 2 (loud): an unterminated double-quoted scalar ('k:
+            // "end\"') was kept raw in silence — warn with the line number
+            // (v1 rejects the file).
+            if (len > 0) {
+                if (raw.characterAt(0UI) == 34US) {
+                    if (this.doubleQuoteCloseIndex(raw) < 0) {
+                        this.warn("line " + lineNo.toString() + ": an unterminated double-quoted scalar '"
+                            + raw + "' — v1 rejects this file")
+                    }
                 }
             }
             // Guard-then-read: keeps the char reads out of compound conditions
@@ -1093,6 +1230,13 @@ namespace Am.Yaml {
 
             var colonPos = this.findMappingColon(trimmed)
             if (colonPos >= 0 && colonPos < trimmed.getLength() - 1) {
+                // Review 2 (loud): a flow collection at the start of a block
+                // line (a top-level '{a: b}' read as the key '{a') — warn
+                // with the line number (v1 reads a real mapping).
+                if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                    this.warn("line " + firstLineNo.toString() + ": a flow collection where a block mapping entry was meant ('"
+                        + trimmed + "') is not read correctly — v1 reads it; rewrite it in block form")
+                }
                 // Has a colon with something after it — it's a key: value line
                 // Build a mapping by re-processing this line and subsequent lines
                 var obj = new YamlObject()
@@ -1468,8 +1612,32 @@ namespace Am.Yaml {
                         arr.addValue(YamlValue.fromNull())
                     }
                 } else {
+                    // Review 2 (loud): a nested block sequence ('- - a') is
+                    // not read as a nested list — the item text '- a' was
+                    // kept as a plain string in silence. Warn with the line
+                    // number (v1 reads a nested list).
+                    if (trimmed.characterAt(0UI) == YamlParser.dash) {
+                        var dashNext: Bool = false
+                        if (trimmed.getLength() == 1) { dashNext = true }
+                        if (trimmed.getLength() > 1) {
+                            var nc: UShort = trimmed.characterAt(1UI)
+                            if (nc == YamlParser.space || nc == YamlParser.tab) { dashNext = true }
+                        }
+                        if (dashNext) {
+                            this.warn("line " + itemLineNo.toString() + ": a nested block sequence ('"
+                                + trimmed + "') is not read as a nested list — v1 reads one; indent the inner items under the dash")
+                        }
+                    }
                     var colonPos = this.findMappingColon(trimmed)
                     if (colonPos >= 0) {
+                        // Review 2 (loud): a flow collection where a block
+                        // mapping entry was meant ('- {a: b}' read as the key
+                        // '{a', '- [x: 1]' as the key '[x') — warn with the
+                        // line number (v1 reads a real mapping/list).
+                        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                            this.warn("line " + itemLineNo.toString() + ": a flow collection where a block mapping entry was meant ('"
+                                + trimmed + "') is not read correctly — v1 reads it; rewrite it in block form")
+                        }
                         // Inline mapping within sequence item
                         var itemObj = new YamlObject()
                         this.processMappingLine(trimmed, indent + 2, itemKeyColumn, itemObj, itemLineNo)

@@ -121,12 +121,15 @@ namespace Am.Yaml.Tests {
             var expected: String = "a/bA" + String.fromBytes([195UB, 169UB], "UTF-8")
             Assert.assertTrue(root.asObject().getString("k") == expected)
             Assert.assertEquals(0, p.warnings.getSize())
-            // \0 is a NUL character.
+            // Review 2 (LOW): \0 is a NUL character — a NUL cannot be held
+            // in an AmLang String, so it now WARNS and is dropped instead of
+            // being produced (the review overturned the old pin, which
+            // asserted the NUL was produced with no warning).
             var p2: YamlParser = this.parse("k: \"a\\0b\"" + this.nl())
             var s: String = p2.parse().asObject().getString("k")
-            Assert.assertEquals(3, s.getLength())
-            Assert.assertTrue(s.characterAt(1UI) == 0US)
-            Assert.assertEquals(0, p2.warnings.getSize())
+            Assert.assertEquals(2, s.getLength())
+            Assert.assertTrue(s == "ab")
+            Assert.assertEquals(1, p2.warnings.getSize())
         }
 
         // An escape outside the YAML set is a warning naming it, not a
