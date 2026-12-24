@@ -56,7 +56,7 @@ namespace Am.Yaml {
                     var lineNo: Int = this.currentLine
                     var line: String = this.parser.parseUntil((ch) => return ch == 10US || ch == 13US)
                     this.skipLineEnding()
-                    var content: String = this.stripComment(line.substring(3UI, (line.getLength() - 3).toUInt()).trim())
+                    var content: String = this.stripComment(line.substring(3UI, (line.getLength() - 3).toUInt()).trim(), false)
                     if (content == "") {
                         // '---   # comment' — just the marker with a comment.
                     } else if (this.findMappingColon(content) >= 0) {
@@ -442,23 +442,28 @@ namespace Am.Yaml {
         // context (a '[...]' value, or a continuation line of one) it also
         // opens at a flow token start (after '[', ',', space, tab), so
         // `k: ["a # b"]` keeps its '#' too. Elsewhere a mid-word quote stays
-        // literal, matching findMappingColon's token-start rule.
-        private fun stripComment(text: String): String {
+        // literal, matching findMappingColon's token-start rule. `itemContent`
+        // is true when the text is a sequence item's content, which may
+        // itself be an inline 'key: value' entry or a nested '- ' item — a
+        // flow collection may then start after the key's colon or after the
+        // item dash (review 3; a plain value text starts at its first
+        // character only).
+        private fun stripComment(text: String, itemContent: Bool): String {
             var flow: Bool = false
             if (text.getLength() > 0) {
                 if (text.characterAt(0UI) == 91US) { flow = true }
             }
-            return this.stripCommentMode(text, flow)
+            return this.stripCommentMode(text, flow, itemContent)
         }
 
         // Comment strip for a continuation line of a multi-line flow
         // sequence: always flow context, whatever the line itself starts
         // with (#1548).
         private fun stripFlowLineComment(text: String): String {
-            return this.stripCommentMode(text, true)
+            return this.stripCommentMode(text, true, false)
         }
 
-        private fun stripCommentMode(text: String, flow: Bool): String {
+        private fun stripCommentMode(text: String, flow: Bool, itemContent: Bool): String {
             var len: Int = text.getLength()
             var inSingle: Bool = false
             var inDouble: Bool = false
@@ -526,9 +531,12 @@ namespace Am.Yaml {
                         }
                     }
                 } else if (ch == 91US || ch == 123US) {
-                    // Review 2: a '[' or '{' at a token start opens flow
-                    // context for the comment strip (see flowDepth above).
-                    if (this.flowOpenStart(text, i)) { flowDepth = flowDepth + 1 }
+                    // Review 3: a '[' or '{' opens flow context only at the
+                    // start of a value or inside an already open flow
+                    // collection (flowOpenStart) — a bracket inside a plain
+                    // scalar opens nothing, so a later quote stays literal
+                    // and the comment cuts where v1 cuts it (r13/r13c).
+                    if (this.flowOpenStart(text, i, flow || flowDepth > 0, itemContent)) { flowDepth = flowDepth + 1 }
                 } else if (ch == 93US || ch == 125US) {
                     if (flowDepth > 0) { flowDepth = flowDepth - 1 }
                 } else if (ch == YamlParser.hash) {
@@ -818,22 +826,55 @@ namespace Am.Yaml {
             return false
         }
 
-        // True when a '[' or '{' at `i` opens a flow collection: at the
-        // start of the text or at a token start — right after a ':', ',',
-        // '[' or '{', possibly across spaces/tabs (review 2: the comment
-        // strip must treat quotes inside a flow collection as quoted spans
-        // even when the line itself does not start with the bracket —
-        // '- k: [ "a # b" ]' on the first key of a sequence item). A bracket
-        // mid-word ('a[1]') does not count.
-        private fun flowOpenStart(text: String, i: Int): Bool {
+        // True when a '[' or '{' at `i` opens a flow collection for the
+        // comment strip. Review 3: only at the START of a value — the start
+        // of the text, right after the key's colon and spaces, or right
+        // after a '- ' item marker (the last two only when the text is a
+        // sequence item's content, `itemContent`) — or inside an ALREADY
+        // OPEN flow collection (`inFlow`), where a token start counts
+        // (right after ':', ',', '[' or '{', across spaces/tabs). A bracket
+        // inside a plain scalar ('a, {b', '-Wl,-rpath, [x') opens nothing:
+        // a later quote then stays literal and the comment cuts where v1
+        // and the previous parser cut it (r13/r13c). A bracket mid-word
+        // ('a[1]') does not count either.
+        private fun flowOpenStart(text: String, i: Int, inFlow: Bool, itemContent: Bool): Bool {
             var j: Int = i - 1
             while (j >= 0) {
                 var pch: UShort = text.characterAt(j.toUInt())
                 if (pch == YamlParser.space || pch == YamlParser.tab) {
                     j = j - 1
                 } else {
-                    if (pch == YamlParser.colon || pch == 44US || pch == 91US || pch == 123US) { return true }
+                    if (inFlow) {
+                        if (pch == YamlParser.colon || pch == 44US || pch == 91US || pch == 123US) { return true }
+                        return false
+                    }
+                    if (itemContent) {
+                        // A sequence item's content may be an inline
+                        // 'key: value' entry or a nested '- ' item.
+                        if (pch == YamlParser.colon) { return true }
+                        if (pch == YamlParser.dash) { return this.itemDashAt(text, j) }
+                    }
                     return false
+                }
+            }
+            return true
+        }
+
+        // True when the '-' at `j` is a sequence-item marker (a '- ' at the
+        // start of the text or of a nested item), not a dash inside a plain
+        // scalar ('a - [b').
+        private fun itemDashAt(text: String, j: Int): Bool {
+            var k: Int = j - 1
+            while (k >= 0) {
+                var pch: UShort = text.characterAt(k.toUInt())
+                if (pch == YamlParser.space || pch == YamlParser.tab) {
+                    k = k - 1
+                } else {
+                    if (pch == YamlParser.dash) {
+                        k = k - 1
+                    } else {
+                        return false
+                    }
                 }
             }
             return true
@@ -1318,6 +1359,15 @@ namespace Am.Yaml {
                 }
                 return YamlValue.fromObject(obj)
             } else {
+                // Review 3: a flow collection at the start of a value with
+                // no mapping colon — a whole document that is a flow
+                // sequence ('[a, b]') — was kept as a plain string in
+                // silence; v1 reads a real list. Loud, like the '{a: b}'
+                // case above.
+                if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+                    this.warn("line " + firstLineNo.toString() + ": a flow collection at the start of a value ('"
+                        + trimmed + "') is not read as a collection — v1 reads it; rewrite it in block form")
+                }
                 // Plain scalar
                 return this.parseScalar(trimmed, firstLineNo)
             }
@@ -1462,7 +1512,7 @@ namespace Am.Yaml {
             if (colonPos + 1 < line.getLength()) {
                 var afterColon: Int = colonPos + 1
                 var restLen: Int = line.getLength() - afterColon
-                rest = this.stripComment(line.substring(afterColon.toUInt(), restLen.toUInt()).trim())
+                rest = this.stripComment(line.substring(afterColon.toUInt(), restLen.toUInt()).trim(), false)
             }
 
             if (rest == "") {
@@ -1594,7 +1644,7 @@ namespace Am.Yaml {
                 // the colon check below so a comment containing ':' is not
                 // mistaken for an inline mapping, and so scalar items like
                 // `- -pthread   # note` yield just `-pthread`.
-                var trimmed = this.stripComment(line.trim())
+                var trimmed = this.stripComment(line.trim(), true)
 
                 if (trimmed.getLength() == 0) {
                     // '- # comment' or a bare '-': the value is a nested block

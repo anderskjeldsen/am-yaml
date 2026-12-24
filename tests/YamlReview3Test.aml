@@ -1,0 +1,86 @@
+namespace Am.Yaml.Tests {
+
+    // Review 3 of #1548/#1538/#1539 (wt-s48): the am-yaml finding of the
+    // third review. Each test names the reviewer's probe it pins (r01..r37
+    // in scratch/review3/yc/r); the reference values were verified against
+    // the previous parser and PyYAML with scratch/review3/yc/cmp3.py.
+    class YamlReview3Test {
+        import Am.Lang
+        import Am.Yaml
+        import Am.Tests
+        import Am.Util.Parsers.Text
+
+        private fun parse(yaml: String): YamlParser {
+            return new YamlParser(new TextParser(yaml))
+        }
+
+        private fun nl(): String {
+            var newlineBytes: UByte[] = [10UB]
+            return String.fromBytes(newlineBytes, "UTF-8")
+        }
+
+        // r13/r13c: a '[' or '{' INSIDE a plain scalar opened flow context
+        // for the comment strip (flowOpenStart counted any bracket after
+        // ':', ',', '[' or '{'), so a later quote opened a span and hid the
+        // ' #' — the value kept text that v1 and the previous parser cut
+        // off. A flow collection starts only at the START of the value (the
+        // start of the text, after the key's colon and spaces, or after a
+        // '- ' item marker) or inside an already open flow collection.
+        test bracketInsideAPlainScalarDoesNotHideTheComment() {
+            // r13: 'k: a, {b "c # d"} # e' — PyYAML and the previous parser
+            // both read the value as 'a, {b "c'.
+            var p: YamlParser = this.parse("k: a, {b \"c # d\"} # e" + this.nl())
+            var v: String = p.parse().asObject().getString("k")
+            Assert.assertTrue(v == "a, {b \"c")
+            Assert.assertEquals(0, p.warnings.getSize())
+            // r13c: 'opts: -Wl,-rpath, [x "a # b" y' -> '-Wl,-rpath, [x "a'.
+            var p2: YamlParser = this.parse("opts: -Wl,-rpath, [x \"a # b\" y" + this.nl())
+            var v2: String = p2.parse().asObject().getString("opts")
+            Assert.assertTrue(v2 == "-Wl,-rpath, [x \"a")
+            Assert.assertEquals(0, p2.warnings.getSize())
+        }
+
+        // A top-level '[a, b]' — a whole document that is a flow sequence —
+        // was kept as a plain string in silence; v1 reads a real list. Loud
+        // now, like the top-level '{a: b}' (YamlReview2Test).
+        test topLevelFlowSequenceDocumentIsLoud() {
+            var p: YamlParser = this.parse("[a, b]" + this.nl())
+            p.parse()
+            Assert.assertTrue(p.warnings.getSize() >= 1)
+            Assert.assertTrue(p.warnings.get(0).indexOf("line 1") >= 0)
+        }
+
+        // Regression guards: the flow constructs that already worked still
+        // work with no warning — a flow sequence on the FIRST key of a
+        // sequence item (q01, the review-2 fix this must not regress), a
+        // nested flow collection inside one (r36), a flow mapping as a
+        // value (r04), and a bracket mid-scalar after a space (r02), where
+        // the comment still cuts as v1 cuts it.
+        test previouslyWorkingFlowConstructsStillWork() {
+            // q01
+            var p: YamlParser = this.parse("- k: [ \"a # b\", c ] # d" + this.nl())
+            var arr: YamlArray = p.parse().asArray()
+            var k: YamlArray = arr.getObject(0).getValue("k").asArray()
+            Assert.assertEquals(2, k.size())
+            Assert.assertTrue(k.getString(0) == "a # b")
+            Assert.assertTrue(k.getString(1) == "c")
+            Assert.assertEquals(0, p.warnings.getSize())
+            // r36
+            var p2: YamlParser = this.parse("k: [a, {b: \"c # d\"}] # e" + this.nl())
+            var arr2: YamlArray = p2.parse().asObject().getValue("k").asArray()
+            Assert.assertTrue(arr2.getString(0) == "a")
+            Assert.assertTrue(arr2.getObject(1).getString("b") == "c # d")
+            Assert.assertEquals(0, p2.warnings.getSize())
+            // r04
+            var p3: YamlParser = this.parse("k: {a: \"x # y\"} # c" + this.nl())
+            var obj3: YamlObject = p3.parse().asObject().getValue("k").asObject()
+            Assert.assertTrue(obj3.getString("a") == "x # y")
+            Assert.assertEquals(0, p3.warnings.getSize())
+            // r02
+            var p4: YamlParser = this.parse("k: x [y \"z # w\"] # c" + this.nl())
+            var v4: String = p4.parse().asObject().getString("k")
+            Assert.assertTrue(v4 == "x [y \"z")
+            Assert.assertEquals(0, p4.warnings.getSize())
+        }
+    }
+}
